@@ -24,6 +24,22 @@ never a delete; a table with nothing to write is not called).
     ERRORS_IN_A_ROW_MAX in a row stop the run red, with the cursor before
     the first of them: TMDb or the database is down.
 
+THE WORKERS (B5.11.1): REGIONS_WORKERS threads (default 8, 1..16) under ONE
+TmdbClient, so its one limiter (thread-safe since B5.11.1) paces every
+thread's requests at TMDB_RATE_LIMIT in total; one SupabaseClient per thread
+for the writes, made at the thread's first title by the factory main() hands
+run; the page reads, the cursor and titles_left stay on the main thread's
+client. Titles are submitted in tmdb_id order, in chunks of workers ×
+CHUNK_PER_WORKER, the budget checked before each one, and each chunk's
+results are READ in tmdb_id order — the stats, the error lines, the streak,
+the progress line and the cursor exactly as the sequential walk reads them.
+A stop while reading (the streak, a 401) ends the reading there: a title
+still in flight finishes (its rows may land) but is neither counted nor
+passed by the cursor, so the next run asks it again; one not started yet is
+cancelled. The cursor never passes a title that was not tried. workers=1 is
+the sequential walk, step for step, with no thread. The first dispatch, on
+3/12, walked 4.1 titles a second sequentially: round trips, not the limiter.
+
 THE CURSOR: bot_state['backfill_regions_cursor'] = {"media_type", "after"},
 the last title done in tmdb_id order, written at each page's end when it
 moved, and at any stop — a 401 among them: TmdbClient._get answers TMDb
@@ -46,7 +62,7 @@ it the same way at its first write, after the SUMMARY.
 
 SUMMARY: processed, release_date_rows, certification_rows, no_data, missing,
 errors, budget_hit, cursor (type:tmdb_id), titles_left (best-effort exact
-count; `unknown` when it fails), titles_per_s.
+count; `unknown` when it fails), titles_per_s, workers.
 
 Requires TMDB_API_KEY, SUPABASE_URL and SUPABASE_KEY. It never writes media.
 
@@ -56,7 +72,9 @@ Run via (HUMANS ONLY — it writes to the production database):
 
 import os
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -76,6 +94,9 @@ ERRORS_IN_A_ROW_MAX = 50
 ERROR_LINES_MAX = 50
 PROGRESS_EVERY = 1000
 _ATTEMPTS, _RETRY_DELAYS = 3, (2, 4)   # the house's transient retry (supabase_client)
+DEFAULT_REGIONS_WORKERS = 8
+MAX_REGIONS_WORKERS = 16
+CHUNK_PER_WORKER = 4                # titles submitted per worker at a time (image_recache's chunk)
 
 
 class _Stop(Exception):
@@ -158,6 +179,32 @@ def _write(db, row: dict, media_type: str, payload, sleep) -> tuple[dict, BaseEx
     return {}, None   # unreachable: the last attempt returns
 
 
+def _title(tmdb, db, row: dict, media_type: str, sleep) -> dict:
+    """One title: its TMDb payload, then its rows through *db*. The outcome
+    the walk reads in tmdb_id order: `missing` (a 404), `written` (a payload
+    came, so a write was tried), `counts` (the rows that landed) and `error`
+    (None when it landed). A missing table (_Stop) and TMDb refusing the key
+    (SystemExit, TmdbClient._get's 401) raise — in the sequential walk here,
+    from a worker where the walk reads the title's result."""
+    outcome = {"missing": False, "written": False, "counts": {}, "error": None}
+    try:
+        payload = tmdb.get_regional_payload(int(row["tmdb_id"]), media_type)
+    except requests.HTTPError as exc:
+        response = getattr(exc, "response", None)
+        if response is not None and response.status_code == 404:
+            outcome["missing"] = True
+        else:
+            outcome["error"] = exc
+        return outcome
+    except Exception as exc:
+        outcome["error"] = exc
+        return outcome
+    if payload is not None:
+        outcome["written"] = True
+        outcome["counts"], outcome["error"] = _write(db, row, media_type, payload, sleep)
+    return outcome
+
+
 def _page(db, media_type: str, after: int, sleep) -> list[dict]:
     response = _call("the read of media", lambda: (
         db.client.table("media").select("id, tmdb_id, media_type").eq("media_type", media_type)
@@ -189,10 +236,15 @@ def _say_stop(stop: _Stop) -> None:
         print(f"[REGIONS] ERROR: {stop.what} failed: {regional_failure(stop.exc)}", flush=True)
 
 
-def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_TIME_BUDGET_MIN) -> dict:
+def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_TIME_BUDGET_MIN, workers: int = 1,
+        make_db=None) -> dict:
     """The walk. *clock* returns the current instant (aware UTC) and *sleep*
-    stands in for time.sleep; both injected by tests. Returns the stats, with
-    `failed` set (a reason) when the run is red."""
+    stands in for time.sleep; both injected by tests. *workers* threads share
+    *tmdb* (and its one limiter); each writes through its own client, made by
+    *make_db* once per thread — required when *workers* is above 1. Returns
+    the stats, with `failed` set (a reason) when the run is red."""
+    if workers > 1 and make_db is None:
+        raise ValueError("run: more than one worker takes make_db, a SupabaseClient per thread")
     started = clock()
     budget = timedelta(minutes=budget_min)
     stats = {"processed": 0, "release_date_rows": 0, "certification_rows": 0, "no_data": 0, "missing": 0,
@@ -226,7 +278,8 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
         return stats
     position = dict(raw) if raw is not None else {"media_type": TYPES[0], "after": 0}
     print(f"[REGIONS] cursor: {position['media_type']}:{position['after']}"
-          f"{'' if raw is not None else ' (none yet: from the first movie)'}; budget {budget_min} min", flush=True)
+          f"{'' if raw is not None else ' (none yet: from the first movie)'}; budget {budget_min} min; "
+          f"workers {workers}", flush=True)
 
     committed = dict(position)          # the last title done that the cursor may pass
     saved = [dict(raw) if raw is not None else None]
@@ -238,6 +291,57 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
 
     streak, error_lines = 0, 0
     refused: SystemExit | None = None
+    local = threading.local()
+
+    def work(row: dict, media_type: str) -> dict:
+        """A worker's title, written through its own thread's client (made at its first title)."""
+        if getattr(local, "db", None) is None:
+            local.db = make_db()
+        return _title(tmdb, local.db, row, media_type, sleep)
+
+    def take(row: dict, media_type: str, outcome_of) -> bool:
+        """One title, read in tmdb_id order as the sequential walk always read
+        it: counted, then its outcome (*outcome_of*: the title's own call, or
+        its worker's result — a 401 or a _Stop raises here), its stats, its
+        error line, the streak, `committed` and the progress line. False when
+        the streak stops the run."""
+        nonlocal position, committed, streak, error_lines
+        tmdb_id = int(row["tmdb_id"])
+        stats["processed"] += 1
+        outcome = outcome_of()
+        error, counts = outcome["error"], outcome["counts"]
+        stats["missing"] += outcome["missing"]
+        stats["release_date_rows"] += counts.get("release_date_rows", 0)
+        stats["certification_rows"] += counts.get("certification_rows", 0)
+        if outcome["written"] and error is None and not counts.get("release_date_rows") \
+                and not counts.get("certification_rows"):
+            stats["no_data"] += 1
+        position = {"media_type": media_type, "after": tmdb_id}
+        if error is None:
+            streak = 0
+            committed = dict(position)
+        else:
+            stats["errors"] += 1
+            streak += 1
+            if error_lines < ERROR_LINES_MAX:
+                error_lines += 1
+                print(f"[REGIONS] {media_type}/{tmdb_id}: {regional_failure(error)}", flush=True)
+                if error_lines == ERROR_LINES_MAX:
+                    print(f"[REGIONS] {ERROR_LINES_MAX} error lines printed; further errors are "
+                          f"counted, not named", flush=True)
+            if streak >= ERRORS_IN_A_ROW_MAX:
+                print(f"[REGIONS] ERROR: {streak} titles failed in a row — TMDb or the database is "
+                      f"down; stopping with the cursor before them "
+                      f"({committed['media_type']}:{committed['after']}).", flush=True)
+                stats["failed"] = "errors in a row"
+                return False
+        if stats["processed"] % PROGRESS_EVERY == 0:
+            print(f"[REGIONS] {stats['processed']} title(s) — at {media_type}:{tmdb_id}, "
+                  f"{stats['errors']} error(s)", flush=True)
+        return True
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="regions") if workers > 1 else None
+    step = workers * CHUNK_PER_WORKER
     try:
         for media_type in TYPES[TYPES.index(position["media_type"]):]:
             if media_type != position["media_type"]:
@@ -247,53 +351,30 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
                     stats["budget_hit"] = 1
                     break
                 rows = _page(db, media_type, position["after"], sleep)
-                for row in rows:
-                    if clock() - started >= budget:
-                        stats["budget_hit"] = 1
-                        break
-                    tmdb_id = int(row["tmdb_id"])
-                    stats["processed"] += 1
-                    error = None
-                    try:
-                        payload = tmdb.get_regional_payload(tmdb_id, media_type)
-                    except requests.HTTPError as exc:
-                        response = getattr(exc, "response", None)
-                        if response is not None and response.status_code == 404:
-                            stats["missing"] += 1
-                        else:
-                            error = exc
-                        payload = None
-                    except Exception as exc:
-                        error, payload = exc, None
-                    if payload is not None and error is None:
-                        counts, error = _write(db, row, media_type, payload, sleep)
-                        stats["release_date_rows"] += counts.get("release_date_rows", 0)
-                        stats["certification_rows"] += counts.get("certification_rows", 0)
-                        if error is None and not counts.get("release_date_rows") \
-                                and not counts.get("certification_rows"):
-                            stats["no_data"] += 1
-                    position = {"media_type": media_type, "after": tmdb_id}
-                    if error is None:
-                        streak = 0
-                        committed = dict(position)
-                    else:
-                        stats["errors"] += 1
-                        streak += 1
-                        if error_lines < ERROR_LINES_MAX:
-                            error_lines += 1
-                            print(f"[REGIONS] {media_type}/{tmdb_id}: {regional_failure(error)}", flush=True)
-                            if error_lines == ERROR_LINES_MAX:
-                                print(f"[REGIONS] {ERROR_LINES_MAX} error lines printed; further errors are "
-                                      f"counted, not named", flush=True)
-                        if streak >= ERRORS_IN_A_ROW_MAX:
-                            print(f"[REGIONS] ERROR: {streak} titles failed in a row — TMDb or the database is "
-                                  f"down; stopping with the cursor before them "
-                                  f"({committed['media_type']}:{committed['after']}).", flush=True)
-                            stats["failed"] = "errors in a row"
+                if pool is None:                                    # one worker: the sequential walk
+                    for row in rows:
+                        if clock() - started >= budget:
+                            stats["budget_hit"] = 1
                             break
-                    if stats["processed"] % PROGRESS_EVERY == 0:
-                        print(f"[REGIONS] {stats['processed']} title(s) — at {media_type}:{tmdb_id}, "
-                              f"{stats['errors']} error(s)", flush=True)
+                        if not take(row, media_type, lambda row=row: _title(tmdb, db, row, media_type, sleep)):
+                            break
+                else:
+                    for start in range(0, len(rows), step):
+                        chunk = []
+                        for row in rows[start:start + step]:
+                            if clock() - started >= budget:
+                                stats["budget_hit"] = 1
+                                break
+                            chunk.append((row, pool.submit(work, row, media_type)))
+                        try:
+                            for row, future in chunk:                # read in tmdb_id order, never as they finish
+                                if not take(row, media_type, future.result):
+                                    break
+                        finally:
+                            for _, future in chunk:
+                                future.cancel()                     # one not started yet is never asked
+                        if stats["budget_hit"] or stats["failed"]:
+                            break
                 if stats["budget_hit"] or stats["failed"]:
                     break
                 save(committed)
@@ -309,6 +390,9 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
               f"{committed['media_type']}:{committed['after']}.", flush=True)
         stats["failed"] = "TMDb refused the key"
         refused = exc
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)           # the titles in flight finish before the SUMMARY
 
     if stats["budget_hit"]:
         print(f"[REGIONS] time budget of {budget_min} min reached after {stats['processed']} title(s)", flush=True)
@@ -318,13 +402,14 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
         _say_stop(stop)
         stats["failed"] = stats["failed"] or stop.what
     stats["cursor"] = f"{committed['media_type']}:{committed['after']}"
+    stats["workers"] = workers
     stats["titles_left"] = _titles_left(db, committed, sleep)
     elapsed = (clock() - started).total_seconds()
     per_s = f"{stats['processed'] / elapsed:.1f}" if stats["processed"] and elapsed > 0 else "-"
     print(f"[REGIONS] SUMMARY processed={stats['processed']} release_date_rows={stats['release_date_rows']} "
           f"certification_rows={stats['certification_rows']} no_data={stats['no_data']} missing={stats['missing']} "
           f"errors={stats['errors']} budget_hit={stats['budget_hit']} cursor={stats['cursor']} "
-          f"titles_left={stats['titles_left']} titles_per_s={per_s}", flush=True)
+          f"titles_left={stats['titles_left']} titles_per_s={per_s} workers={workers}", flush=True)
     if refused is not None:
         raise refused               # the 401's own exit (1), now that the cursor and the SUMMARY are out
     return stats
@@ -349,10 +434,12 @@ def main(clock=None, sleep=None) -> None:
     print("[REGIONS] Starting the regional release dates and certifications backfill...")
     config = load_env()
     budget_min = _knob("REGIONS_TIME_BUDGET_MIN", DEFAULT_REGIONS_TIME_BUDGET_MIN, 1, MAX_REGIONS_TIME_BUDGET_MIN)
+    workers = _knob("REGIONS_WORKERS", DEFAULT_REGIONS_WORKERS, 1, MAX_REGIONS_WORKERS)
     db = SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"])
-    tmdb = TmdbClient(api_key=config["TMDB_API_KEY"])
+    tmdb = TmdbClient(api_key=config["TMDB_API_KEY"])              # ONE client, so one limiter for every thread
     stats = run(db, tmdb, clock=clock if clock is not None else (lambda: datetime.now(timezone.utc)),
-                sleep=sleep if sleep is not None else time.sleep, budget_min=budget_min)
+                sleep=sleep if sleep is not None else time.sleep, budget_min=budget_min, workers=workers,
+                make_db=lambda: SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"]))
     if stats.get("failed"):
         sys.exit(1)  # said above: the run is red
 

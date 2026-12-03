@@ -34,7 +34,8 @@ from bot import backfill_regions as mod
 from bot.supabase_client import REGIONS_MIGRATION, SupabaseClient
 
 FAKE_ENV = {"TMDB_API_KEY": "fake-tmdb-key", "SUPABASE_URL": "https://project.supabase.invalid",
-            "SUPABASE_KEY": "fake-supabase-key"}
+            "SUPABASE_KEY": "fake-supabase-key",
+            "REGIONS_WORKERS": "1"}      # B5.11.1: main() defaults to 8; these runs are the sequential walk
 T = "T00:00:00.000Z"
 TITLES = [("movie", 100), ("movie", 200), ("movie", 300), ("movie", 400), ("tv", 50), ("tv", 60)]
 ALL_ASKED = [(media_type, tmdb_id) for media_type, tmdb_id in TITLES]
@@ -46,7 +47,8 @@ NOTHING_FOR_THE_EIGHT = {"results": [{"iso_3166_1": "FR", "release_dates": [
 
 SUMMARY_RE = re.compile(
     r"(?m)^\[REGIONS\] SUMMARY processed=(\d+) release_date_rows=(\d+) certification_rows=(\d+) no_data=(\d+) "
-    r"missing=(\d+) errors=(\d+) budget_hit=(\d) cursor=(\S+) titles_left=(\S+) titles_per_s=(\S+)$")
+    r"missing=(\d+) errors=(\d+) budget_hit=(\d) cursor=(\S+) titles_left=(\S+) titles_per_s=(\S+) "
+    r"workers=1$")                       # B5.11.1: the SUMMARY names the workers; every run here is sequential
 SUMMARY_KEYS = ("processed", "release_date_rows", "certification_rows", "no_data", "missing", "errors", "budget_hit",
                 "cursor", "titles_left", "titles_per_s")
 
