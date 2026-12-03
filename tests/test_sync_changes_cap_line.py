@@ -3,7 +3,9 @@ sync_changes' cap line says what is true (RUN B5.11.1 · 0c): the existing
 changed titles over MAX_EXISTING_REFRESH are not refreshed this run, and
 main.py's Step 10 reaches one only when its re-check buckets
 (get_titles_to_reverify) bring it due — not every title, so not «picked up
-by main.py's Step 10». Log text only.
+by main.py's Step 10» — and even then never rewrites its overview, genres or
+is_documentary, which only this refresh writes on an existing row (0c.1).
+Log text only.
 
 Fakes only (tests/test_regional_sites.py's): main() runs end to end with the
 cap at 1 and two existing titles changed. Run from the repo root:
@@ -47,6 +49,8 @@ class CapLineTest(unittest.TestCase):
         self.assertIn("re-check buckets", line)
         self.assertIn("get_titles_to_reverify", line)
         self.assertIn("bring it due", line)
+        # 0c.1: Step 10 is no catch-up for what the refresh alone writes (main.py's media_update has none of these).
+        self.assertIn("never rewrites its overview, genres or is_documentary", line)
         # Positive control: the line's other numbers — one title over a cap of one — and the line after it.
         self.assertEqual(m.groups(), ("1", "1"))
         self.assertIn("[CHANGES] 2 already in DB (1 to refresh).", out)
