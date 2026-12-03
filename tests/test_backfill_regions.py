@@ -88,6 +88,10 @@ class _Query:
         if self.db.transient:
             raise self.db.transient.pop(0)
         upsert = self.first("upsert")
+        if upsert is not None and self.db.plan.get(self.table):
+            outcome = self.db.plan[self.table].pop(0)                 # this table's next upsert: None lands
+            if outcome is not None:
+                raise outcome
         if upsert is not None:
             if self.table in self.db.fail_writes:
                 raise _ApiError("23514", "new row violates check constraint")
@@ -120,13 +124,14 @@ class _Db:
     upsert_release_dates = SupabaseClient.upsert_release_dates
     upsert_certifications = SupabaseClient.upsert_certifications
 
-    def __init__(self, titles, cursor=None, missing=None, fail_writes=(), transient=()):
+    def __init__(self, titles, cursor=None, missing=None, fail_writes=(), transient=(), plan=None):
         self.client = self
         self.media = [{"id": f"uuid-{media_type}-{tmdb_id}", "tmdb_id": tmdb_id, "media_type": media_type}
                       for media_type, tmdb_id in titles]
         self.state = {} if cursor is None else {mod.CURSOR_KEY: copy.deepcopy(cursor)}
         self.state_writes, self.upserts, self.requests = [], [], []
         self.missing, self.fail_writes, self.transient = dict(missing or {}), set(fail_writes), list(transient)
+        self.plan = {table: list(outcomes) for table, outcomes in (plan or {}).items()}
 
     def table(self, name):
         return _Query(self, name)
@@ -389,6 +394,44 @@ class OutcomesTest(unittest.TestCase):
         self.assertEqual(tmdb.asked, ALL_ASKED)
         self.assertIsNone(stats["failed"])
         self.assertEqual(db.state[mod.CURSOR_KEY], {"media_type": "tv", "after": 60})
+
+    def test_a_refused_key_ends_the_run_red_after_the_cursor_and_the_summary(self):
+        # TmdbClient._get answers a 401 with sys.exit(1): SystemExit, which no `except Exception` sees.
+        db, tmdb = _Db(TITLES), _Tmdb(fail={("movie", 300): SystemExit(1)})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+            mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None)
+        self.assertEqual(caught.exception.code, 1)                           # still the 401's exit
+        self.assertEqual(tmdb.asked, [("movie", 100), ("movie", 200), ("movie", 300)])   # nothing asked after it
+        self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "movie", "after": 200})
+        summary = _summary(out.getvalue())
+        self.assertIsNotNone(summary, out.getvalue())
+        self.assertEqual((summary["cursor"], summary["titles_left"]), ("movie:200", "4"))
+        self.assertIn("[REGIONS] ERROR: TMDb refused the key", out.getvalue())
+        # Through main, the run exits 1.
+        out, code = _main(_Db(TITLES), _Tmdb(fail={("movie", 300): SystemExit(1)}))
+        self.assertEqual(code, 1)
+        # Positive control: the same walk without the 401 reaches the last show.
+        db = _Db(TITLES)
+        _run(db, _Tmdb())
+        self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "tv", "after": 60})
+
+    def test_a_retried_write_counts_the_rows_that_landed_once(self):
+        busy = _ApiError("503", "Service Unavailable")
+        # Attempt 1: the dates land, the certifications fail; attempts 2 and 3: the dates fail. The dates are there.
+        db = _Db(TITLES[:1], plan={"media_release_dates": [None, busy, busy], "media_certifications": [busy]})
+        out, stats = _run(db, _Tmdb())
+        self.assertEqual(sum(len(rows) for name, rows, _ in db.upserts if name == "media_release_dates"), 1)
+        summary = _summary(out)
+        self.assertIsNotNone(summary, out)
+        self.assertEqual((summary["release_date_rows"], summary["certification_rows"], summary["errors"]),
+                         ("1", "0", "1"))
+        # Positive control: a write that lands on its retry counts its rows once, not once per attempt.
+        db = _Db(TITLES[:1], plan={"media_certifications": [busy]})
+        out, stats = _run(db, _Tmdb())
+        self.assertEqual(sum(len(rows) for name, rows, _ in db.upserts if name == "media_release_dates"), 2)
+        self.assertEqual((_summary(out)["release_date_rows"], _summary(out)["certification_rows"],
+                          _summary(out)["errors"]), ("1", "1", "0"))
 
     def test_a_red_stop_exits_1(self):
         fail = {("movie", t): RuntimeError("down") for t in (100, 200, 300)}

@@ -26,8 +26,10 @@ never a delete; a table with nothing to write is not called).
 
 THE CURSOR: bot_state['backfill_regions_cursor'] = {"media_type", "after"},
 the last title done in tmdb_id order, written at each page's end when it
-moved, and at any stop. A value this script did not write stops the run
-before any TMDb request. Once the shows are done the cursor stays on the last
+moved, and at any stop — a 401 among them: TmdbClient._get answers TMDb
+refusing the key with sys.exit(1), and the run writes its cursor and its
+SUMMARY before that exit goes on (B5.11 · 0c.1). A value this script did
+not write stops the run before any TMDb request. Once the shows are done the cursor stays on the last
 one: a later dispatch reads an empty page and ends with titles_left=0. A
 fresh walk from the first movie takes the key removed by hand.
 
@@ -129,20 +131,29 @@ def _call(what: str, fn, sleep):
             _retrying(what, attempt, exc, sleep)
 
 
+def _landed(before: dict, attempt: dict) -> dict:
+    """Rows per table that landed: every attempt sends the same rows (an
+    upsert), so a table's count is the most any attempt landed — once, never
+    once per attempt, and never lost to a later attempt that failed first."""
+    return {key: max(before.get(key, 0), attempt.get(key, 0)) for key in before.keys() | attempt.keys()}
+
+
 def _write(db, row: dict, media_type: str, payload, sleep) -> tuple[dict, BaseException | None]:
     """One title's write, retried while the failure is transient: the rows
-    of the last attempt, and its error (None when it landed). A missing table
-    is a _Stop."""
+    that landed over its attempts (_landed), and the last attempt's error
+    (None when it landed). A missing table is a _Stop."""
+    landed: dict = {}
     for attempt in range(1, _ATTEMPTS + 1):
         counts: dict = {}
         try:
             write_regional_info(db, row["id"], media_type, payload, counts=counts)
-            return counts, None
+            return _landed(landed, counts), None
         except Exception as exc:
+            landed = _landed(landed, counts)
             if is_missing_table(exc):
                 raise _Stop(f"the regional write of {media_type}/{row['tmdb_id']}", exc, missing=True) from None
             if not _transient(exc) or attempt >= _ATTEMPTS:
-                return counts, exc
+                return landed, exc
             _retrying(f"the regional write of {media_type}/{row['tmdb_id']}", attempt, exc, sleep)
     return {}, None   # unreachable: the last attempt returns
 
@@ -226,6 +237,7 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
             saved[0] = dict(value)
 
     streak, error_lines = 0, 0
+    refused: SystemExit | None = None
     try:
         for media_type in TYPES[TYPES.index(position["media_type"]):]:
             if media_type != position["media_type"]:
@@ -292,6 +304,11 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
     except _Stop as stop:
         _say_stop(stop)
         stats["failed"] = stop.what
+    except SystemExit as exc:       # TmdbClient._get's 401: TMDb refused TMDB_API_KEY; it exits after this run's cursor
+        print(f"[REGIONS] ERROR: TMDb refused the key (401) — stopping with the cursor at "
+              f"{committed['media_type']}:{committed['after']}.", flush=True)
+        stats["failed"] = "TMDb refused the key"
+        refused = exc
 
     if stats["budget_hit"]:
         print(f"[REGIONS] time budget of {budget_min} min reached after {stats['processed']} title(s)", flush=True)
@@ -308,6 +325,8 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
           f"certification_rows={stats['certification_rows']} no_data={stats['no_data']} missing={stats['missing']} "
           f"errors={stats['errors']} budget_hit={stats['budget_hit']} cursor={stats['cursor']} "
           f"titles_left={stats['titles_left']} titles_per_s={per_s}", flush=True)
+    if refused is not None:
+        raise refused               # the 401's own exit (1), now that the cursor and the SUMMARY are out
     return stats
 
 
