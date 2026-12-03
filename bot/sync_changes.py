@@ -178,8 +178,9 @@ def main() -> None:
         print(
             f"[CHANGES] {cap_dropped} existing changed title(s) over the "
             f"MAX_EXISTING_REFRESH={max_existing_refresh} cap — NOT refreshed this run "
-            f"(movies/tv interleaved before slicing so neither type is starved; "
-            f"the rest are still picked up by main.py's Step 10 reverify queue)."
+            f"(movies/tv interleaved before slicing so neither type is starved); "
+            f"main.py's Step 10 reaches one only when its re-check buckets "
+            f"(get_titles_to_reverify) bring it due."
         )
 
     print(
