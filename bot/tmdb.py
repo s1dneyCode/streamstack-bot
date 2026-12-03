@@ -111,10 +111,6 @@ def _iso_day(raw) -> str | None:
     return raw[:10]
 
 
-def _stripped(value) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
 def regional_release_dates(data: dict | None,
                            regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, dict[int, str]]:
     """
@@ -150,38 +146,52 @@ def regional_release_dates(data: dict | None,
 def regional_certifications(data: dict | None, media_type: str,
                             regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, str]:
     """
-    A title's certification per country (B5.11): {region: certification}, by
-    get_certification's own rule over the payload it reads.
+    A title's certification per country (B5.11): {region: certification},
+    each country by get_certification's own rule (_certification_for).
 
     A movie (release_dates): per country the first non-empty certification,
     stripped, in TMDb's order — a country listed twice is read on. A show
     (content_ratings, any media_type but 'movie', as get_certification has
     it): the country's rating, stripped, decided by the country's first block.
-    A blank is never kept; only the countries of *regions*. Pure: no request.
+    A blank is never kept; only the countries of *regions* (two capital
+    letters each). Pure: no request.
 
-    For the same payload its «US» is get_certification's answer. The one place
-    they part: a null certification (TMDb sends "" for none) makes
-    get_certification's .strip() raise, and it answers None for the movie;
-    this skips the null and reads on.
+    For ANY payload its «US» is get_certification's answer — a malformed one
+    too: where get_certification's walk raises and it answers None (a null
+    certification met before a rating, an entry or a country that is not an
+    object), the country gets no row (B5.11 · 0a.1).
     """
     found: dict[str, str] = {}
-    decided: set[str] = set()
-    for region, country in _countries(data, regions):
-        if region in decided:
-            continue
-        if media_type == "movie":
-            for entry in country.get("release_dates") or []:
-                certification = _stripped(entry.get("certification")) if isinstance(entry, dict) else ""
-                if certification:
-                    found[region] = certification
-                    decided.add(region)
-                    break
-        else:
-            decided.add(region)   # get_certification answers on a show's first block of a country, blank or not
-            rating = _stripped(country.get("rating"))
-            if rating:
-                found[region] = rating
+    for region in dict.fromkeys(r for r in regions if isinstance(r, str) and _REGION.fullmatch(r)):
+        certification = _certification_for(data, media_type, region)
+        if certification:
+            found[region] = certification
     return found
+
+
+def _certification_for(data, media_type: str, region: str) -> str | None:
+    """get_certification's rule for one country, over a payload in hand —
+    line for line, with *region* where it has "US", its failures included:
+    whatever makes its walk raise answers None here, as its `except
+    Exception` makes it answer for the US. get_certification itself is not
+    touched (B5.11's decision); tests/test_regional_release_info.py's R6 and
+    R6b hold the two to the same answer."""
+    try:
+        if media_type == "movie":
+            for country in data.get("results", []):
+                if country.get("iso_3166_1") == region:
+                    for entry in country.get("release_dates", []):
+                        cert = entry.get("certification", "").strip()
+                        if cert:
+                            return cert
+        else:
+            for country in data.get("results", []):
+                if country.get("iso_3166_1") == region:
+                    rating = country.get("rating", "").strip()
+                    return rating if rating else None
+    except Exception:
+        return None
+    return None
 
 
 class TmdbClient:

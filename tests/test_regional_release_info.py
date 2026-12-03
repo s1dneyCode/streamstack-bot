@@ -200,7 +200,8 @@ class CertificationsTest(unittest.TestCase):
             _show(_rating("BR", "16")),
             {},
         ]
-        with mock.patch.object(tmdb, "_get", side_effect=AssertionError("a payload in hand makes no request")):
+        # The guard records instead of raising: get_certification's own `except Exception` would swallow a raise.
+        with mock.patch.object(tmdb, "_get") as get:
             for payload in movies:
                 with self.subTest(movie=payload):
                     self.assertEqual(regional_certifications(payload, "movie").get("US"),
@@ -213,6 +214,52 @@ class CertificationsTest(unittest.TestCase):
             self.assertEqual(tmdb.get_certification(tmdb_id=550, media_type="movie", data=movies[0]), "PG-13")
             self.assertEqual(tmdb.get_certification(tmdb_id=550, media_type="movie", data=movies[1]), "R")
             self.assertEqual(tmdb.get_certification(tmdb_id=1399, media_type="tv", data=shows[0]), "TV-14")
+        get.assert_not_called()                                  # a payload in hand makes no request
+        # Positive control for the guard: without a payload, get_certification's request is recorded.
+        with mock.patch.object(tmdb, "_get", return_value={}) as get:
+            tmdb.get_certification(tmdb_id=550, media_type="movie")
+        get.assert_called_once_with("/movie/550/release_dates")
+
+    def test_r6b_control_a_malformed_payload_answers_like_get_certification(self):
+        # get_certification answers None for the US whenever its walk raises (its `except Exception`): a null
+        # or non-text certification met before a non-empty one, an entry or a country that is not an object, a
+        # null list. The parser applies the same rule to every country, so for ANY payload its «US» is that
+        # answer — never a rating the US column does not hold.
+        tmdb = TmdbClient(api_key="fake-tmdb-key")
+        null_cert = {"certification": None, "release_date": "a", "type": 3}
+        number_cert = {"certification": 12, "release_date": "a", "type": 3}
+        movies = [
+            _movie(_country("US", null_cert, _release(4, "c", "PG-13"))),        # null before a rating
+            _movie(_country("US", number_cert, _release(4, "c", "PG-13"))),      # a number before a rating
+            _movie(_country("US", "junk", _release(4, "c", "R"))),               # an entry that is not an object
+            {"results": ["junk", _country("US", _release(3, "b", "R"))]},        # a country that is not an object
+            {"results": [{"iso_3166_1": "US", "release_dates": None}, _country("US", _release(3, "b", "R"))]},
+            _movie(_country("US", _release(3, "b", "PG-13"), null_cert)),        # control: rating first, then null
+            _movie(_country("US", {"release_date": "a", "type": 3}, _release(4, "c", "R"))),   # no key: "" read on
+        ]
+        shows = [
+            _show({"iso_3166_1": "US", "rating": None}),
+            {"results": ["junk", _rating("US", "TV-MA")]},
+            _show(_rating("BR", "16"), {"iso_3166_1": "US"}),                    # no key: "" → None
+            _show(_rating("US", "TV-MA"), "junk"),                               # control: decided before the junk
+        ]
+        with mock.patch.object(tmdb, "_get") as get:
+            for payload in movies:
+                with self.subTest(movie=payload):
+                    self.assertEqual(regional_certifications(payload, "movie").get("US"),
+                                     tmdb.get_certification(tmdb_id=550, media_type="movie", data=payload))
+            for payload in shows:
+                with self.subTest(show=payload):
+                    self.assertEqual(regional_certifications(payload, "tv").get("US"),
+                                     tmdb.get_certification(tmdb_id=1399, media_type="tv", data=payload))
+            # Positive controls: the rule still answers where get_certification does.
+            self.assertEqual(tmdb.get_certification(tmdb_id=550, media_type="movie", data=movies[5]), "PG-13")
+            self.assertEqual(regional_certifications(movies[6], "movie"), {"US": "R"})
+            self.assertEqual(regional_certifications(shows[3], "tv"), {"US": "TV-MA"})
+        get.assert_not_called()
+        # The rule holds per country: a null in MX's block leaves MX without a row, not the US.
+        mixed = _movie(_country("MX", null_cert, _release(4, "c", "B")), _country("US", _release(3, "b", "R")))
+        self.assertEqual(regional_certifications(mixed, "movie"), {"US": "R"})
 
 
 # ── the fetcher ───────────────────────────────────────────────────────────
