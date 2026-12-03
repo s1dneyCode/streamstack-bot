@@ -35,7 +35,12 @@ Steps per title (in order):
   3. Credits        — fetch cast, directors, writers, producers (skipped if media_credits rows exist)
   4. Seasons        — fetch seasons + episodes (TV only, skipped if media_seasons rows exist)
   5. Title logos    — fetch title logo URL + its luminance, one update (skipped if already set)
-  6. Certifications — fetch US certification (skipped if already set)
+  6. Certifications — US certification (skipped if already set), read since
+                       B5.11 from the payload Step 0 appended (no request of its own)
+  6b. Regions       — the eight countries' release dates and certifications (B5.11),
+                       from the same payload; ONE request for it when Step 0 failed.
+                       Best-effort: a failure is one line and a count
+                       (SUMMARY regional_errors), never the row's
   7. Runtime        — fetch runtime minutes (movies only, skipped if already set)
   8. Genres         — fill genres array (skipped if already set)
   9. States         — update is_streamable_now (always runs, no API call); never writes
@@ -55,8 +60,8 @@ from datetime import datetime, timezone
 import httpx  # supabase's own transport (installed with it): its errors are the dropped-connection class
 import requests
 
-from .tmdb import TmdbClient
-from .supabase_client import SupabaseClient
+from .tmdb import TmdbClient, regional_append
+from .supabase_client import SupabaseClient, regional_failure, write_regional_info
 from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
@@ -227,6 +232,10 @@ def main() -> None:
         "states":   0,
         "errors":   0,
         "missing":  0,
+        # B5.11: Step 6b's rows and failures (never in errors).
+        "release_date_rows":  0,
+        "certification_rows": 0,
+        "regional_errors":    0,
     }
     enriched_count = 0
 
@@ -254,9 +263,17 @@ def main() -> None:
         # the identical endpoint. Initialized to {} before the try so it is
         # always defined: on a non-404 failure it stays {} and those steps
         # fall back to their own fetch, exactly as they did before.
+        #
+        # Since B5.11 this call — the one detail call every row gets — also
+        # appends release_dates (a movie) or content_ratings (a show): the
+        # payload Step 6 reads its certification from and Step 6b writes the
+        # eight countries from. base_ok says it came back.
         base_detail: dict = {}
+        base_ok = False
         try:
-            base_detail = tmdb._get(f"/{media_type}/{tmdb_id}")
+            base_detail = tmdb._get(f"/{media_type}/{tmdb_id}",
+                                    params={"append_to_response": regional_append(media_type)})
+            base_ok = True
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 404:
                 db.set_tmdb_missing(media_id)
@@ -398,9 +415,24 @@ def main() -> None:
             row_had_error = True
 
         # ── Step 6: Certifications ──────────────────────────────────────
+        # B5.11: the payload get_certification reads came appended to Step 0's
+        # call; when Step 0 failed, ONE request brings it here. Step 6 reads it
+        # (its own request is gone, its rule is the same) and Step 6b writes
+        # the eight countries from it. A failed fetch leaves {} — no
+        # certification this run, as when get_certification's own fetch failed.
+        regional_data: dict = {}
+        regional_fetch_error: Exception | None = None
+        if base_ok:
+            regional_data = base_detail.get(regional_append(media_type)) or {}
+        else:
+            try:
+                regional_data = tmdb.get_regional_payload(tmdb_id=tmdb_id, media_type=media_type)
+            except Exception as exc:
+                regional_fetch_error = exc
+
         if not row.get("certification"):
             try:
-                cert = tmdb.get_certification(tmdb_id=tmdb_id, media_type=media_type)
+                cert = tmdb.get_certification(tmdb_id=tmdb_id, media_type=media_type, data=regional_data)
                 if cert:
                     db.client.table("media").update({"certification": cert}).eq("id", media_id).execute()
                     stats["certs"] += 1
@@ -409,6 +441,22 @@ def main() -> None:
                 print(f"[ENRICH]   cert: failed — {exc}")
                 stats["errors"] += 1
                 row_had_error = True
+
+        # ── Step 6b: Regions (B5.11) ─────────────────────────────────────
+        # The eight countries' release dates and certifications from that same
+        # payload. Best-effort: a failure is one line and a count, and never
+        # sets row_had_error — enriched_at does not wait for it.
+        if regional_fetch_error is not None:
+            stats["regional_errors"] += 1
+            print(f"[ENRICH]   regions: fetch failed — {regional_failure(regional_fetch_error)}")
+        else:
+            try:
+                dates, certifications = write_regional_info(db, media_id, media_type, regional_data, counts=stats)
+                if dates or certifications:
+                    print(f"[ENRICH]   regions: {dates} release date(s), {certifications} certification(s)")
+            except Exception as exc:
+                stats["regional_errors"] += 1
+                print(f"[ENRICH]   regions: failed — {regional_failure(exc)}")
 
         # ── Step 7: Runtime (movies only) ───────────────────────────────
         if media_type == "movie" and not row.get("runtime"):
@@ -514,7 +562,9 @@ def main() -> None:
     )
     print(
         f"\n[ENRICH] SUMMARY scanned={scanned} enriched={enriched_count} "
-        f"missing={stats['missing']} errors={stats['errors']} remaining_null={remaining_null}"
+        f"missing={stats['missing']} errors={stats['errors']} remaining_null={remaining_null} "
+        f"release_date_rows={stats['release_date_rows']} certification_rows={stats['certification_rows']} "
+        f"regional_errors={stats['regional_errors']}"
     )
 
 

@@ -23,9 +23,10 @@ from datetime import date
 
 import requests
 
-from .tmdb import TmdbClient
+from .tmdb import TmdbClient, regional_append
 from .omdb import OmdbClient
-from .supabase_client import SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS
+from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS,
+                              regional_failure, write_regional_info)
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
@@ -272,6 +273,12 @@ def main() -> None:
     total = len(new_items)
     step9_inserted = 0
     step9_failed   = 0
+    # B5.11: the eight countries' release dates and certifications, written by
+    # Steps 9 and 10 from the payload their own detail call brings. Best-effort:
+    # counted in the SUMMARY (release_date_rows, certification_rows,
+    # regional_errors), never in errors, never a title's failure.
+    regional        = {"release_date_rows": 0, "certification_rows": 0}
+    regional_errors = 0
 
     for index, item in enumerate(new_items, start=1):
         title      = item["title"]
@@ -398,6 +405,15 @@ def main() -> None:
             if any(names for kinds in watch_providers.values() for names in kinds.values()):
                 db.upsert_streaming_availability(media_id=media_id, providers=watch_providers)
             db.update_streaming_last_checked(media_id)
+            # B5.11: the eight countries from certification_data — the payload the
+            # detail call above appended (release_dates or content_ratings), so no
+            # request of its own. A failure is one line and a count.
+            try:
+                write_regional_info(db, media_id, media_type, certification_data, counts=regional)
+            except Exception as exc:
+                regional_errors += 1
+                print(f"[BOT] Step 9 {title}: regional release dates/certifications failed — "
+                      f"{regional_failure(exc)}")
         else:
             step9_failed += 1
         print(f"[BOT] Step 9 {index}/{total}: {title} (status={status or 'unknown'})")
@@ -429,9 +445,12 @@ def main() -> None:
         # covers both what Step 10 (providers) and the old Step 10b
         # (popularity/status/vote_count/tmdb_score/runtime) each fetched
         # separately. A 404 here means the title has been removed from
-        # TMDB entirely.
+        # TMDB entirely. Since B5.11 it also appends release_dates (a movie) or
+        # content_ratings (a show): the eight countries' release dates and
+        # certifications, at no extra request.
         try:
-            detail = tmdb._get(f"/{media_type}/{tmdb_id}", params={"append_to_response": "watch/providers"})
+            detail = tmdb._get(f"/{media_type}/{tmdb_id}",
+                               params={"append_to_response": f"watch/providers,{regional_append(media_type)}"})
         except requests.HTTPError as exc:
             http_status = exc.response.status_code if exc.response is not None else None
             if http_status == 404:
@@ -511,6 +530,16 @@ def main() -> None:
         except Exception as exc:
             print(f"[BOT] Step 10 {title}: failed — {exc}")
             step10_errors += 1
+
+        # B5.11: the eight countries from the payload the same call appended —
+        # on its own, whatever became of the writes above; a failure is one
+        # line and a count, never the title's.
+        try:
+            write_regional_info(db, media_id, media_type, detail.get(regional_append(media_type)),
+                                counts=regional)
+        except Exception as exc:
+            regional_errors += 1
+            print(f"[BOT] Step 10 {title}: regional release dates/certifications failed — {regional_failure(exc)}")
 
     print(f"[BOT] Step 10 done. {reverified} titles re-verified (providers + popularity/status), {step10_missing} flagged missing, {step10_errors} errors.")
 
@@ -910,7 +939,9 @@ def main() -> None:
         f"\n[BOT] SUMMARY discovered={len(combined)} new_inserted={step9_inserted} "
         f"reverified={reverified} enriched={rt_updated + rt_recovered} errors={total_errors} "
         f"dedup_cross_type={len(dedup_cross_type)} skipped_other_type={skipped_other_type} "
-        f"cross_type_collisions={cross_type_collisions}"
+        f"cross_type_collisions={cross_type_collisions} "
+        f"release_date_rows={regional['release_date_rows']} certification_rows={regional['certification_rows']} "
+        f"regional_errors={regional_errors}"
     )
 
 

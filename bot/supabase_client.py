@@ -296,7 +296,8 @@ def is_missing_table(exc: BaseException) -> bool:
     )
 
 
-def write_regional_info(db, media_id: str, media_type: str, payload: dict | None) -> tuple[int, int]:
+def write_regional_info(db, media_id: str, media_type: str, payload: dict | None,
+                        counts: dict | None = None) -> tuple[int, int]:
     """
     One title's release dates and certifications for the eight countries
     (B5.11) — the one call of the four sites (the nightly's Steps 9 and 10,
@@ -311,11 +312,19 @@ def write_regional_info(db, media_id: str, media_type: str, payload: dict | None
     hints notwithstanding). Returns (release-date rows, certification rows).
     A failed write raises: the caller prints one line (regional_failure) and
     counts it.
+
+    *counts*, when given, gains each write's rows as it lands, under
+    release_date_rows and certification_rows — so a SUMMARY counts the dates
+    that landed before the certifications failed (B5.11 · 0b).
     """
     dates = regional_release_dates(payload)
     certifications = regional_certifications(payload, media_type)
-    return (db.upsert_release_dates(media_id, dates) if dates else 0,
-            db.upsert_certifications(media_id, certifications) if certifications else 0)
+    counts = counts if counts is not None else {}
+    date_rows = db.upsert_release_dates(media_id, dates) if dates else 0
+    counts["release_date_rows"] = counts.get("release_date_rows", 0) + date_rows
+    certification_rows = db.upsert_certifications(media_id, certifications) if certifications else 0
+    counts["certification_rows"] = counts.get("certification_rows", 0) + certification_rows
+    return date_rows, certification_rows
 
 
 def regional_failure(exc: BaseException) -> str:

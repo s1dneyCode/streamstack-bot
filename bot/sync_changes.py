@@ -17,7 +17,9 @@ Changed ids are batch-checked against the DB first, then split two ways:
   - Otherwise → skipped (doesn't clear the bar for a bare insert).
 
   Ids we ALREADY have — refreshed in place from one appended detail call
-  (append_to_response=watch/providers), capped at MAX_EXISTING_REFRESH
+  (append_to_response=watch/providers, plus since B5.11 release_dates for a
+  movie or content_ratings for a show: the eight countries' release dates and
+  certifications, written best-effort), capped at MAX_EXISTING_REFRESH
   (default 2000) per run. This is what keeps a title's mutable fields from
   freezing at whatever they were on the day it was first ingested:
   popularity/popularity_score, tmdb_score, vote_count, status, overview,
@@ -52,8 +54,9 @@ from itertools import zip_longest
 
 import requests
 
-from .tmdb import TmdbClient
-from .supabase_client import SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS
+from .tmdb import TmdbClient, regional_append
+from .supabase_client import (SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS, regional_failure,
+                              write_regional_info)
 from .filters import passes_sync_quality_filter, build_bare_media_record
 
 DEFAULT_WINDOW_HOURS = 24
@@ -247,6 +250,10 @@ def main() -> None:
     refresh_missing  = 0
     refresh_errors   = 0
     type_mismatches  = 0
+    # B5.11: the eight countries' release dates and certifications, from the
+    # payload the refresh's call appends — best-effort, counted in the SUMMARY.
+    regional         = {"release_date_rows": 0, "certification_rows": 0}
+    regional_errors  = 0
 
     for tmdb_id, media_type in existing_candidates:
         entry = existing_map[tmdb_id]
@@ -262,7 +269,8 @@ def main() -> None:
             continue
 
         try:
-            detail = tmdb._get(f"/{media_type}/{tmdb_id}", params={"append_to_response": "watch/providers"})
+            detail = tmdb._get(f"/{media_type}/{tmdb_id}",
+                               params={"append_to_response": f"watch/providers,{regional_append(media_type)}"})
         except requests.HTTPError as exc:
             http_status = exc.response.status_code if exc.response is not None else None
             if http_status == 404:
@@ -372,6 +380,17 @@ def main() -> None:
             print(f"[CHANGES]   {media_type}/{tmdb_id}: refresh failed — {exc}")
             refresh_errors += 1
 
+        # B5.11: the eight countries from the payload the same call appended —
+        # on its own, whatever became of the refresh above; a failure is one
+        # line and a count, never the title's.
+        try:
+            write_regional_info(db, media_id, media_type, detail.get(regional_append(media_type)),
+                                counts=regional)
+        except Exception as exc:
+            regional_errors += 1
+            print(f"[CHANGES]   {media_type}/{tmdb_id}: regional release dates/certifications failed — "
+                  f"{regional_failure(exc)}")
+
     print(
         f"[CHANGES] Refresh done. {refreshed} refreshed, {refresh_missing} flagged missing, "
         f"{type_mismatches} skipped (media_type mismatch), {refresh_errors} errors."
@@ -386,7 +405,9 @@ def main() -> None:
         f"\n[CHANGES] SUMMARY checked={checked} skipped_existing={skipped_existing} "
         f"new_inserted={new_inserted} errors={errors} "
         f"refreshed={refreshed} refresh_missing={refresh_missing} refresh_errors={refresh_errors} "
-        f"refresh_type_mismatches={type_mismatches} refresh_cap_dropped={cap_dropped}"
+        f"refresh_type_mismatches={type_mismatches} refresh_cap_dropped={cap_dropped} "
+        f"release_date_rows={regional['release_date_rows']} certification_rows={regional['certification_rows']} "
+        f"regional_errors={regional_errors}"
     )
 
 
