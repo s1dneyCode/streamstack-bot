@@ -29,16 +29,21 @@ TmdbClient, so its one limiter (thread-safe since B5.11.1) paces every
 thread's requests at TMDB_RATE_LIMIT in total; one SupabaseClient per thread
 for the writes, made at the thread's first title by the factory main() hands
 run; the page reads, the cursor and titles_left stay on the main thread's
-client. Titles are submitted in tmdb_id order, in chunks of workers ×
-CHUNK_PER_WORKER, the budget checked before each one, and each chunk's
-results are READ in tmdb_id order — the stats, the error lines, the streak,
-the progress line and the cursor exactly as the sequential walk reads them.
-A stop while reading (the streak, a 401) ends the reading there: a title
-still in flight finishes (its rows may land) but is neither counted nor
-passed by the cursor, so the next run asks it again; one not started yet is
-cancelled. The cursor never passes a title that was not tried. workers=1 is
-the sequential walk, step for step, with no thread. The first dispatch, on
-3/12, walked 4.1 titles a second sequentially: round trips, not the limiter.
+client. Titles are submitted in tmdb_id order, at most `workers` in flight:
+a sliding window, the next title submitted as the oldest is read, the
+budget checked before each one. A spent budget therefore stops the walk
+within one title per worker, as it stops the sequential walk within one
+title (0b.1: chunks of workers × 4, submitted at once, let the check fire
+once a chunk, so a run could overrun by four titles per worker in series).
+The results are READ in tmdb_id order — the stats, the error lines, the
+streak, the progress line and the cursor exactly as the sequential walk
+reads them. A stop while reading (the streak, a 401, a missing table) ends
+the reading there: a title still in flight finishes before the SUMMARY (its
+rows may land) but is neither counted nor passed by the cursor, so the next
+run asks it again; nothing past the window is asked. The cursor never passes
+a title that was not tried. workers=1 is the sequential walk, step for step,
+with no thread. The first dispatch, on 3/12, walked 4.1 titles a second
+sequentially: round trips, not the limiter.
 
 THE CURSOR: bot_state['backfill_regions_cursor'] = {"media_type", "after"},
 the last title done in tmdb_id order, written at each page's end when it
@@ -74,6 +79,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -96,7 +102,6 @@ PROGRESS_EVERY = 1000
 _ATTEMPTS, _RETRY_DELAYS = 3, (2, 4)   # the house's transient retry (supabase_client)
 DEFAULT_REGIONS_WORKERS = 8
 MAX_REGIONS_WORKERS = 16
-CHUNK_PER_WORKER = 4                # titles submitted per worker at a time (image_recache's chunk)
 
 
 class _Stop(Exception):
@@ -341,7 +346,6 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
         return True
 
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="regions") if workers > 1 else None
-    step = workers * CHUNK_PER_WORKER
     try:
         for media_type in TYPES[TYPES.index(position["media_type"]):]:
             if media_type != position["media_type"]:
@@ -358,23 +362,26 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
                             break
                         if not take(row, media_type, lambda row=row: _title(tmdb, db, row, media_type, sleep)):
                             break
-                else:
-                    for start in range(0, len(rows), step):
-                        chunk = []
-                        for row in rows[start:start + step]:
-                            if clock() - started >= budget:
-                                stats["budget_hit"] = 1
-                                break
-                            chunk.append((row, pool.submit(work, row, media_type)))
-                        try:
-                            for row, future in chunk:                # read in tmdb_id order, never as they finish
-                                if not take(row, media_type, future.result):
+                else:                                               # a sliding window of `workers` in flight
+                    queue, window = iter(rows), deque()
+                    try:
+                        while True:
+                            while len(window) < workers and not stats["budget_hit"]:
+                                row = next(queue, None)
+                                if row is None:
                                     break
-                        finally:
-                            for _, future in chunk:
-                                future.cancel()                     # one not started yet is never asked
-                        if stats["budget_hit"] or stats["failed"]:
-                            break
+                                if clock() - started >= budget:
+                                    stats["budget_hit"] = 1
+                                    break
+                                window.append((row, pool.submit(work, row, media_type)))
+                            if not window:
+                                break
+                            row, future = window.popleft()          # read in tmdb_id order, never as they finish
+                            if not take(row, media_type, future.result):
+                                break
+                    finally:
+                        for _, future in window:
+                            future.cancel()                         # one not started yet is never asked
                 if stats["budget_hit"] or stats["failed"]:
                     break
                 save(committed)

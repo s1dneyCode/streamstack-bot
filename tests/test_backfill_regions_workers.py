@@ -4,10 +4,13 @@ threads (default 8, 1..16) under ONE TmdbClient and its one limiter, one
 SupabaseClient per thread for the writes (a factory main() hands run), and
 the results read in tmdb_id order, so the stats, the error lines, the streak,
 the progress line and the cursor mean what they meant in the sequential walk.
-Titles are submitted in chunks of workers × CHUNK_PER_WORKER, the budget
-checked before each one; a stop while reading (the streak, a 401) ends the
-reading there, and a title finished beyond it is neither counted nor passed
-by the cursor. workers=1 is the sequential walk, step for step.
+At most `workers` titles are in flight (B5.11.1 · 0b.1: a sliding window,
+the next title submitted as the oldest is read), the budget checked before
+each one, so a spent budget stops the walk within one title per worker; a
+stop while reading (the streak, a 401, a missing table) ends the reading
+there, a title in flight beyond it finishes before the SUMMARY and is
+neither counted nor passed by the cursor, and nothing past the window is
+asked. workers=1 is the sequential walk, step for step.
 
 The fakes are B1–B4's (tests/test_backfill_regions.py), subclassed with one
 lock around every request, clock advance and append, since several threads
@@ -29,10 +32,10 @@ from datetime import timedelta
 from unittest import mock
 
 from bot import backfill_regions as mod
-from bot.supabase_client import RELEASE_DATES_TABLE, SupabaseClient
+from bot.supabase_client import CERTIFICATIONS_TABLE, REGIONS_MIGRATION, RELEASE_DATES_TABLE, SupabaseClient
 from bot.tmdb import TmdbClient
-from tests.test_backfill_regions import (MOVIE_US, NOTHING_FOR_THE_EIGHT, SHOW_US, SUMMARY_KEYS, TITLES, _Clock, _Db,
-                                         _http, _Query, _Tmdb)
+from tests.test_backfill_regions import (MOVIE_US, NOTHING_FOR_THE_EIGHT, SHOW_US, SUMMARY_KEYS, TITLES, _ApiError,
+                                         _Clock, _Db, _http, _Query, _Tmdb)
 
 BASE_ENV = {"TMDB_API_KEY": "fake-tmdb-key", "SUPABASE_URL": "https://project.supabase.invalid",
             "SUPABASE_KEY": "fake-supabase-key"}
@@ -53,7 +56,10 @@ class _SafeQuery(_Query):
 
 class _SafeDb(_Db):
     """The main thread's client: B1–B4's _Db behind one lock. `factory` makes a worker's client over the same
-    tables; `constructor` stands in for SupabaseClient in main() (the first call is this client)."""
+    tables; `constructor` stands in for SupabaseClient in main() (the first call is this client). Every client
+    of one _SafeDb builds its requests with `query_class`."""
+
+    query_class = _SafeQuery
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -63,7 +69,7 @@ class _SafeDb(_Db):
     def table(self, name):
         with self.lock:
             self.main_tables.append(name)
-        return _SafeQuery(self, name)
+        return self.query_class(self, name)
 
     def get_bot_state(self, key):
         with self.lock:
@@ -98,7 +104,7 @@ class _Writer:
     def table(self, name):
         with self.db.lock:
             self.threads.add(threading.get_ident())
-        return _SafeQuery(self.db, name)
+        return self.db.query_class(self.db, name)
 
 
 class _SafeTmdb(_Tmdb):
@@ -130,6 +136,75 @@ class _StepClock(_Clock):
         now = self.now
         self.advance(self.step)
         return now
+
+
+class _DoneClock(_Clock):
+    """Wall time as the walk meets it: the budget is untouched until the first title finishes, and spent from
+    then on (*spent_after* seconds). Only the main thread reads it."""
+
+    def __init__(self, tmdb, spent_after):
+        super().__init__()
+        self.tmdb, self.start, self.spent_after = tmdb, self.now, spent_after
+
+    def __call__(self):
+        return self.start + timedelta(seconds=self.spent_after if self.tmdb.done else 0)
+
+
+class _GoneQuery(_SafeQuery):
+    """public.media_certifications is gone when `gone_for`'s rows are written: a table that disappears mid-walk."""
+
+    def execute(self):
+        upsert = self.first("upsert")
+        if self.table == CERTIFICATIONS_TABLE and upsert is not None \
+                and any(row["media_id"] == self.db.gone_for for row in upsert[1][0]):
+            raise _ApiError("PGRST205", "Could not find the table 'public.media_certifications' in the schema cache")
+        return super().execute()
+
+
+class _GoneDb(_SafeDb):
+    query_class = _GoneQuery
+    gone_for = "uuid-movie-300"
+
+
+class _Events:
+    """One ordered record shared by the fake database's writes and the run's output."""
+
+    def __init__(self):
+        self.lock, self.items = threading.Lock(), []
+
+    def add(self, item):
+        with self.lock:
+            self.items.append(item)
+
+
+class _EventQuery(_SafeQuery):
+    def execute(self):
+        result = super().execute()
+        upsert = self.first("upsert")
+        if upsert is not None:
+            self.db.events.add(("write", upsert[1][0][0]["media_id"]))
+        return result
+
+
+class _EventDb(_SafeDb):
+    query_class = _EventQuery
+
+    def __init__(self, *args, events, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.events = events
+
+
+class _EventOut(io.StringIO):
+    """The run's stdout, with the SUMMARY's moment recorded among the writes."""
+
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    def write(self, text):
+        if text.startswith("[REGIONS] SUMMARY"):
+            self.events.add(("summary",))
+        return super().write(text)
 
 
 def _run(db, tmdb, *, workers, clock=None, budget_min=170):
@@ -352,6 +427,96 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(_summary(out)["budget_hit"], "0")
         self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "movie", "after": 800})
 
+    def test_w4b_a_budget_spent_while_titles_run_stops_within_one_title_per_worker(self):
+        # B5.11.1 · 0b.1. In wall time the budget runs out WHILE titles run, not between two submissions: here it
+        # is spent the moment the first title finishes. Each title takes 0.2 s.
+        sixteen = [("movie", t) for t in range(1, 17)]
+        slow = {title: 0.2 for title in sixteen}
+        for workers, most in ((4, 4), (1, 1)):
+            with self.subTest(workers=workers):
+                db, tmdb = _SafeDb(sixteen), _SafeTmdb(delays=slow)
+                out, stats = _run(db, tmdb, workers=workers, clock=_DoneClock(tmdb, 60), budget_min=1)
+                summary = _summary(out)
+                self.assertIsNotNone(summary, out)
+                asked = sorted(t for _, t in tmdb.asked)
+                self.assertGreaterEqual(len(asked), 1)
+                self.assertLessEqual(len(asked), most)                     # one title per worker past the budget
+                self.assertEqual(asked, list(range(1, len(asked) + 1)))     # in tmdb_id order, nothing skipped
+                self.assertEqual((summary["processed"], summary["budget_hit"], summary["cursor"]),
+                                 (str(len(asked)), "1", f"movie:{len(asked)}"))
+                self.assertIsNone(stats["failed"])
+        # Positive control: a budget that never runs out takes all sixteen.
+        db, tmdb = _SafeDb(sixteen), _SafeTmdb()
+        out, _ = _run(db, tmdb, workers=4, clock=_DoneClock(tmdb, 0), budget_min=1)
+        self.assertEqual(len(tmdb.asked), 16)
+        self.assertEqual(_summary(out)["budget_hit"], "0")
+
+
+# ── W9: a missing table, met in a worker ─────────────────────────────────
+
+class MissingTableTest(unittest.TestCase):
+
+    def test_w9_a_table_gone_mid_walk_stops_the_run_red_with_the_cursor_before_it(self):
+        for workers in (4, 1):
+            with self.subTest(workers=workers):
+                db, tmdb = _GoneDb(TITLES), _SafeTmdb()
+                out, stats = _run(db, tmdb, workers=workers)
+                summary = _summary(out)
+                self.assertIsNotNone(summary, out)
+                self.assertEqual(stats["failed"], "the regional write of movie/300")
+                self.assertIn(f"[REGIONS] ERROR: the regional write of movie/300: the server has no "
+                              f"public.media_release_dates or public.media_certifications — apply "
+                              f"{REGIONS_MIGRATION}.", out)
+                self.assertEqual((summary["processed"], summary["cursor"], summary["titles_left"]),
+                                 ("3", "movie:200", "4"))
+                self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "movie", "after": 200})
+                self.assertNotIn(("tv", 50), tmdb.asked)                   # the shows are never reached
+        out, code = _main(_GoneDb(TITLES), _SafeTmdb(), env={**BASE_ENV, "REGIONS_WORKERS": "4"})
+        self.assertEqual(code, 1)
+        # Positive control: with the table there, the same walk ends green on the last show.
+        db = _SafeDb(TITLES)
+        out, stats = _run(db, _SafeTmdb(), workers=4)
+        self.assertIsNone(stats["failed"])
+        self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "tv", "after": 60})
+
+
+# ── W10, W11: what a stop leaves behind ───────────────────────────────────
+
+class StopPathTest(unittest.TestCase):
+
+    def test_w10_a_stop_asks_nothing_past_the_window(self):
+        # Sixteen titles, 0.2 s each, a 401 on the second: the walk asks the window around it and no further.
+        sixteen = [("movie", t) for t in range(1, 17)]
+        db = _SafeDb(sixteen)
+        tmdb = _SafeTmdb(fail={("movie", 2): SystemExit(1)}, delays={title: 0.2 for title in sixteen})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
+        asked = sorted(t for _, t in tmdb.asked)
+        self.assertLessEqual(max(asked), 2 + 4 - 1)                         # the 401's title and the window behind it
+        self.assertEqual(asked, list(range(1, max(asked) + 1)))
+        summary = _summary(out.getvalue())
+        self.assertIsNotNone(summary, out.getvalue())
+        self.assertEqual((summary["processed"], summary["cursor"]), ("2", "movie:1"))
+        # Positive control: the window was full — titles behind the 401 were asked.
+        self.assertGreater(max(asked), 2)
+
+    def test_w11_the_summary_comes_after_the_titles_in_flight_land(self):
+        # The first title's 401 is read at once, while the second still runs (0.3 s): the run waits for it.
+        events = _Events()
+        db = _EventDb(TITLES, events=events)
+        tmdb = _SafeTmdb(fail={("movie", 100): SystemExit(1)}, delays={("movie", 200): 0.3})
+        out = _EventOut(events)
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
+        items = list(events.items)
+        self.assertIn(("summary",), items)
+        self.assertIn(("write", "uuid-movie-200"), items)                  # it landed: it was in flight
+        self.assertLess(items.index(("write", "uuid-movie-200")), items.index(("summary",)))
+        summary = _summary(out.getvalue())
+        self.assertIsNotNone(summary, out.getvalue())
+        self.assertEqual((summary["processed"], summary["cursor"]), ("1", "movie:0"))   # and it was not counted
+
 
 # ── W5: a 401 in a worker ─────────────────────────────────────────────────
 
@@ -400,9 +565,7 @@ class StreakTest(unittest.TestCase):
         self.assertIn("[REGIONS] ERROR: 50 titles failed in a row — TMDb or the database is down; stopping with "
                       "the cursor before them (movie:10).", out)
         asked = {t for _, t in tmdb.asked}
-        chunk = 4 * mod.CHUNK_PER_WORKER
-        last_chunk_end = -(-60 // chunk) * chunk                            # the chunk the 60th title fell in
-        self.assertLessEqual(max(asked), last_chunk_end)                    # no chunk submitted after the stop
+        self.assertLessEqual(max(asked), 60 + 4 - 1)                        # the window: the 60th and three behind it
         # Positive control: every title the walk read was asked.
         self.assertTrue(set(range(1, 61)) <= asked)
 
