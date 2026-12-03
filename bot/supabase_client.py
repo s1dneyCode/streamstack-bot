@@ -107,6 +107,8 @@ Expected schema (create once in the Supabase dashboard / migrations):
         --   last_synced_at   (sync_changes.py)    {"last_synced_at": "<iso ts>"}
         --   discover_cursor  (coverage_sweep.py)  {"media_type", "year", "page"}
         --                                         or {"done": true} once exhausted
+        --   backfill_regions_cursor (backfill_regions.py)  {"media_type", "after"}:
+        --                                         the last title done (B5.11)
 
     public.media_related
         media_id           uuid        REFERENCES media(id)  -- the title these are related to
