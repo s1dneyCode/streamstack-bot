@@ -73,6 +73,32 @@ Expected schema (create once in the Supabase dashboard / migrations):
         first_seen_at     timestamptz DEFAULT now()  -- set once, never overwritten on update
         UNIQUE (media_id, provider_name, region, monetization_type)
 
+    public.media_release_dates       -- B5.11: media_por_pais_20261203_2_migracion.sql
+        media_id      uuid        NOT NULL REFERENCES media(id) ON DELETE CASCADE
+        region        text        NOT NULL CHECK (region ~ '^[A-Z]{2}$')  -- one of tmdb.CURATED_REGIONS
+        release_type  smallint    NOT NULL CHECK (release_type BETWEEN 1 AND 6)
+                                  -- TMDb's: 1 premiere, 2 theatrical (limited), 3 theatrical,
+                                  -- 4 digital, 5 physical, 6 TV
+        release_date  date        NOT NULL      -- that country's and type's EARLIEST date
+        updated_at    timestamptz NOT NULL DEFAULT now()  -- now on every write
+        PRIMARY KEY (media_id, region, release_type)
+        INDEX (region, release_type, release_date)
+
+    public.media_certifications      -- B5.11: the same migration
+        media_id      uuid        NOT NULL REFERENCES media(id) ON DELETE CASCADE
+        region        text        NOT NULL CHECK (region ~ '^[A-Z]{2}$')
+        certification text        NOT NULL CHECK (non-blank)
+        updated_at    timestamptz NOT NULL DEFAULT now()  -- now on every write
+        PRIMARY KEY (media_id, region)
+        -- Both: RLS lets anon and authenticated SELECT; INSERT/UPDATE/DELETE
+        -- are service_role's (the bot's key). Parsed by tmdb.py's
+        -- regional_release_dates / regional_certifications, written by
+        -- upsert_release_dates / upsert_certifications through
+        -- write_regional_info: upsert only, on the primary key, never a
+        -- delete — a release or a rating TMDb stops listing stays until a
+        -- later decision. media.us_release_date and media.certification
+        -- (US only) are written exactly as before.
+
     public.bot_state
         key        text  PRIMARY KEY
         value      jsonb
@@ -105,6 +131,8 @@ from datetime import date, datetime, timedelta, timezone
 import httpx  # supabase's own transport (installed with it): its errors are the dropped-connection class
 
 from supabase import create_client, Client
+
+from .tmdb import regional_certifications, regional_release_dates
 
 _BAYES_M = 500    # minimum votes threshold
 _BAYES_C = 72.07  # global mean score
@@ -248,6 +276,58 @@ def is_missing_function(exc: BaseException) -> bool:
     return getattr(exc, "code", None) == "PGRST202" or "Could not find the function" in str(
         getattr(exc, "message", None) or exc
     )
+
+
+# The eight countries' release dates and certifications (B5.11): two tables,
+# one migration (applied by Fran on 3/12).
+REGIONS_MIGRATION = "media_por_pais_20261203_2_migracion.sql"
+RELEASE_DATES_TABLE = "media_release_dates"
+CERTIFICATIONS_TABLE = "media_certifications"
+_MISSING_TABLE_CODES = {"PGRST205", "42P01"}
+
+
+def is_missing_table(exc: BaseException) -> bool:
+    """True when the server says a table does not exist: PostgREST's PGRST205
+    ("Could not find the table ... in the schema cache") or Postgres's 42P01
+    (relation does not exist) — tmdb_mirror's precedent (B5.8). A missing
+    function (PGRST202) is is_missing_function's, not this."""
+    return str(getattr(exc, "code", None)) in _MISSING_TABLE_CODES or "Could not find the table" in str(
+        getattr(exc, "message", None) or exc
+    )
+
+
+def write_regional_info(db, media_id: str, media_type: str, payload: dict | None) -> tuple[int, int]:
+    """
+    One title's release dates and certifications for the eight countries
+    (B5.11) — the one call of the four sites (the nightly's Steps 9 and 10,
+    sync_changes' refresh, the enrichment) and of backfill_regions.py.
+
+    *payload* is TMDb's release_dates (a movie) or content_ratings (a show),
+    standalone or appended to a detail call: tmdb.regional_release_dates and
+    tmdb.regional_certifications parse it, *db*'s upsert_release_dates and
+    upsert_certifications write it. A table with nothing to write is not
+    called, so a payload with nothing for the eight makes no request.
+    *media_id* is media.id, the uuid (as text — the older writers' `int`
+    hints notwithstanding). Returns (release-date rows, certification rows).
+    A failed write raises: the caller prints one line (regional_failure) and
+    counts it.
+    """
+    dates = regional_release_dates(payload)
+    certifications = regional_certifications(payload, media_type)
+    return (db.upsert_release_dates(media_id, dates) if dates else 0,
+            db.upsert_certifications(media_id, certifications) if certifications else 0)
+
+
+def regional_failure(exc: BaseException) -> str:
+    """What the one line of a failed regional write says: the migration to
+    apply when a table is missing; otherwise the error's kind, its message
+    (cut at 200 characters) and its code."""
+    if is_missing_table(exc):
+        return (f"the server has no public.{RELEASE_DATES_TABLE} or public.{CERTIFICATIONS_TABLE} — "
+                f"apply {REGIONS_MIGRATION}")
+    code = getattr(exc, "code", None)
+    message = str(getattr(exc, "message", None) or exc)[:200]
+    return f"{type(exc).__name__}: {message}" + (f" (code {code})" if code is not None else "")
 
 
 def _rpc_int(data) -> int:
@@ -669,6 +749,57 @@ class SupabaseClient:
         except Exception as exc:
             print(f"[Supabase] Error upserting trailers for media_id={media_id}: {exc}")
             raise
+
+    def upsert_release_dates(self, media_id: str, by_region: dict[str, dict[int, str]] | None) -> int:
+        """
+        Upsert one title's release dates into public.media_release_dates
+        (B5.11): one row per country and TMDb release type, from
+        {region: {release_type: 'YYYY-MM-DD'}} as tmdb.regional_release_dates
+        parses it. Conflict key: the primary key (media_id, region,
+        release_type), deduped by it before upserting (see
+        _dedupe_by_conflict_key). updated_at is now on every row: the column's
+        DEFAULT fires on an INSERT only, and an upsert that updates must say
+        when. Never a delete: a release TMDb stops listing stays.
+
+        An empty dict writes nothing and makes no request. Returns the rows
+        upserted. Raises on failure — never returns 0 to mean "failed
+        silently."
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [
+            {"media_id": media_id, "region": region, "release_type": kind, "release_date": day, "updated_at": now}
+            for region, dates in (by_region or {}).items()
+            for kind, day in (dates or {}).items()
+        ]
+        if not rows:
+            return 0
+        rows = _dedupe_by_conflict_key(rows, ("media_id", "region", "release_type"))
+        self.client.table(RELEASE_DATES_TABLE).upsert(rows, on_conflict="media_id,region,release_type").execute()
+        return len(rows)
+
+    def upsert_certifications(self, media_id: str, by_region: dict[str, str] | None) -> int:
+        """
+        Upsert one title's certifications into public.media_certifications
+        (B5.11): one row per country, from {region: certification} as
+        tmdb.regional_certifications parses it (never blank: the server's
+        CHECK refuses one). Conflict key: the primary key (media_id, region),
+        deduped by it before upserting. updated_at is now on every row, as in
+        upsert_release_dates. Never a delete: a rating TMDb stops listing
+        stays.
+
+        An empty dict writes nothing and makes no request. Returns the rows
+        upserted. Raises on failure.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [
+            {"media_id": media_id, "region": region, "certification": certification, "updated_at": now}
+            for region, certification in (by_region or {}).items()
+        ]
+        if not rows:
+            return 0
+        rows = _dedupe_by_conflict_key(rows, ("media_id", "region"))
+        self.client.table(CERTIFICATIONS_TABLE).upsert(rows, on_conflict="media_id,region").execute()
+        return len(rows)
 
     def upload_image(self, bucket: str, path: str, image_bytes: bytes, content_type: str = "image/jpeg",
                      cache_seconds: int | None = None) -> str | None:

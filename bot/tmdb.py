@@ -12,7 +12,7 @@ import math
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import NamedTuple
 
@@ -43,6 +43,16 @@ _RETRY_AFTER_MAX_SECONDS = 300.0
 # here costs zero extra API requests — it's just which of the already-fetched
 # countries we bother to parse out.
 CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
+# Since B5.11 the same eight are the countries whose release dates and
+# certifications are kept (regional_release_dates, regional_certifications):
+# one constant, no second list.
+
+# TMDb's release types, the ones public.media_release_dates keeps per country
+# (B5.11; the server's CHECK is 1..6): 1 premiere, 2 theatrical (limited),
+# 3 theatrical, 4 digital, 5 physical, 6 TV.
+RELEASE_TYPES = (1, 2, 3, 4, 5, 6)
+_REGION = re.compile(r"[A-Z]{2}")
+_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")   # ASCII digits only
 
 _PRODUCER_JOBS = {"Producer", "Executive Producer"}
 
@@ -70,6 +80,108 @@ def _extract_producers(crew: list[dict]) -> list[dict]:
             seen.add(m["name"])
             result.append({"name": m["name"]})
     return result
+
+
+def regional_append(media_type: str) -> str:
+    """The sub-resource that carries a title's release dates and certifications
+    (B5.11): release_dates for a movie, content_ratings for a show — what a
+    detail call appends (append_to_response) and what get_regional_payload
+    asks for alone."""
+    return "release_dates" if media_type == "movie" else "content_ratings"
+
+
+def _countries(data, regions) -> list[tuple[str, dict]]:
+    """The payload's countries that are among *regions* — each two capital
+    letters, so no row the server's CHECK refuses — in TMDb's order."""
+    wanted = {r for r in regions if isinstance(r, str) and _REGION.fullmatch(r)}
+    return [(country["iso_3166_1"], country) for country in ((data or {}).get("results") or [])
+            if isinstance(country, dict) and isinstance(country.get("iso_3166_1"), str)
+            and country["iso_3166_1"] in wanted]
+
+
+def _iso_day(raw) -> str | None:
+    """YYYY-MM-DD cut from TMDb's ISO timestamp (a bare date reads the same),
+    or None when it is empty or not a real date."""
+    if not isinstance(raw, str) or not _ISO_DAY.fullmatch(raw[:10]):
+        return None
+    try:
+        date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+    return raw[:10]
+
+
+def _stripped(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def regional_release_dates(data: dict | None,
+                           regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, dict[int, str]]:
+    """
+    A title's release dates per country and per TMDb release type (B5.11),
+    from TMDb's release_dates payload — /movie/{id}/release_dates, or the key
+    a detail call appends: {region: {release_type: 'YYYY-MM-DD'}}.
+
+    Only the countries of *regions* (CURATED_REGIONS, the eight) and the types
+    of RELEASE_TYPES (1..6); per country and type the EARLIEST date, cut to
+    YYYY-MM-DD from TMDb's timestamp, whatever TMDb's order (a country listed
+    twice is one country). An entry of another type, with an empty date or
+    one that is not a real date, is skipped; a country with nothing left is
+    absent. Pure: no request. A show's content_ratings carries no release
+    dates, so it answers {}.
+    """
+    found: dict[str, dict[int, str]] = {}
+    for region, country in _countries(data, regions):
+        for entry in country.get("release_dates") or []:
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            if type(kind) is not int or kind not in RELEASE_TYPES:   # a bool is not a TMDb type
+                continue
+            day = _iso_day(entry.get("release_date"))
+            if day is None:
+                continue
+            dates = found.setdefault(region, {})
+            if kind not in dates or day < dates[kind]:
+                dates[kind] = day
+    return found
+
+
+def regional_certifications(data: dict | None, media_type: str,
+                            regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, str]:
+    """
+    A title's certification per country (B5.11): {region: certification}, by
+    get_certification's own rule over the payload it reads.
+
+    A movie (release_dates): per country the first non-empty certification,
+    stripped, in TMDb's order — a country listed twice is read on. A show
+    (content_ratings, any media_type but 'movie', as get_certification has
+    it): the country's rating, stripped, decided by the country's first block.
+    A blank is never kept; only the countries of *regions*. Pure: no request.
+
+    For the same payload its «US» is get_certification's answer. The one place
+    they part: a null certification (TMDb sends "" for none) makes
+    get_certification's .strip() raise, and it answers None for the movie;
+    this skips the null and reads on.
+    """
+    found: dict[str, str] = {}
+    decided: set[str] = set()
+    for region, country in _countries(data, regions):
+        if region in decided:
+            continue
+        if media_type == "movie":
+            for entry in country.get("release_dates") or []:
+                certification = _stripped(entry.get("certification")) if isinstance(entry, dict) else ""
+                if certification:
+                    found[region] = certification
+                    decided.add(region)
+                    break
+        else:
+            decided.add(region)   # get_certification answers on a show's first block of a country, blank or not
+            rating = _stripped(country.get("rating"))
+            if rating:
+                found[region] = rating
+    return found
 
 
 class TmdbClient:
@@ -1557,6 +1669,19 @@ class TmdbClient:
         release_date    = min(all_dates) if all_dates else None
         us_release_date = min(us_dates) if us_dates else None
         return release_date, us_release_date
+
+    def get_regional_payload(self, tmdb_id: int, media_type: str) -> dict:
+        """
+        The one payload a title's release dates and certifications are parsed
+        from (B5.11): /movie/{id}/release_dates for a movie,
+        /tv/{id}/content_ratings for a show — ONE request, through _get (its
+        limiter, its retries, its 401 rule). For backfill_regions.py, and for
+        the enrichment when its Step 0 detail call (which appends the same
+        sub-resource) failed. Its errors propagate, a 404 among them and quiet:
+        the caller counts it (a title gone from TMDb).
+        """
+        kind = "movie" if media_type == "movie" else "tv"
+        return self._get(f"/{kind}/{tmdb_id}/{regional_append(media_type)}", quiet_statuses=frozenset({404}))
 
     def get_watch_providers(self, tmdb_id: int, media_type: str, data: dict | None = None,
                             regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, dict[str, list[str]]]:
