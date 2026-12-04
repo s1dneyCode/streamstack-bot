@@ -14,7 +14,9 @@ asked. workers=1 is the sequential walk, step for step.
 
 The fakes are B1–B4's (tests/test_backfill_regions.py), subclassed with one
 lock around every request, clock advance and append, since several threads
-now share them; B1–B4's own fakes are unchanged. Run from the repo root:
+now share them; B1–B4's own fakes are unchanged. Where a control needs titles
+to finish or be taken up in a given order, a gate in the fake makes that
+order (0b.2), so no control rests on a timing margin. Run from the repo root:
     python -m unittest discover -s tests -t . -v
 """
 
@@ -107,22 +109,40 @@ class _Writer:
         return self.db.query_class(self.db, name)
 
 
+GATE_TIMEOUT = 10      # seconds a gated title waits for its other title before it goes on anyway
+
+
 class _SafeTmdb(_Tmdb):
     """B1–B4's _Tmdb behind one lock; `delays` holds a title back (real seconds, before the lock), and `done`
-    records the order titles finished in, `threads` the threads that asked."""
+    records the order titles finished in, `started` the order they were taken up, `threads` the threads that
+    asked. A gate (0b.2) holds a title until another one has finished (`after`) or has been taken up
+    (`after_start`): an order a control needs, made by the fake instead of hoped for from the scheduler. A gate
+    gives up after GATE_TIMEOUT seconds, so a walk that never takes the other title up fails its assertions
+    instead of hanging."""
 
-    def __init__(self, *args, delays=None, **kwargs):
+    def __init__(self, *args, delays=None, after=None, after_start=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.lock, self.delays, self.done, self.threads = threading.Lock(), dict(delays or {}), [], set()
+        self.after, self.after_start, self.started = dict(after or {}), dict(after_start or {}), []
+        self.changed = threading.Condition(self.lock)
 
     def get_regional_payload(self, tmdb_id, media_type):
-        real_time.sleep(self.delays.get((media_type, tmdb_id), 0))
+        title = (media_type, tmdb_id)
+        with self.changed:
+            self.started.append(title)
+            self.changed.notify_all()
+            if title in self.after_start:
+                self.changed.wait_for(lambda: self.after_start[title] in self.started, timeout=GATE_TIMEOUT)
+            if title in self.after:
+                self.changed.wait_for(lambda: self.after[title] in self.done, timeout=GATE_TIMEOUT)
+        real_time.sleep(self.delays.get(title, 0))
         with self.lock:
             self.threads.add(threading.get_ident())
             try:
                 return super().get_regional_payload(tmdb_id, media_type)
             finally:
-                self.done.append((media_type, tmdb_id))
+                self.done.append(title)
+                self.changed.notify_all()
 
 
 class _StepClock(_Clock):
@@ -250,14 +270,16 @@ def _rows(db):
 class SameWalkTest(unittest.TestCase):
 
     def _both(self, cursor=None):
-        """B1/B4's catalogue — a title with nothing for the eight, a 404, a 500 — at one worker and at four; the
-        first title is held back, so at four it finishes after the titles behind it."""
+        """B1/B4's catalogue — a title with nothing for the eight, a 404, a 500 — at one worker and at four. At
+        four the first title waits until the second has finished (a gate, not a delay: 0b.2), so it finishes after
+        a title behind it whatever the scheduler does."""
         runs = {}
         for workers in (1, 4):
             db = _SafeDb(TITLES, cursor=cursor)
             tmdb = _SafeTmdb(payloads={("movie", 200): NOTHING_FOR_THE_EIGHT},
                              fail={("movie", 300): _http(404), ("tv", 50): _http(500)},
-                             delays={("movie", 100): 0.3, ("movie", 300): 0.1})
+                             delays={("movie", 300): 0.1},
+                             after={("movie", 100): ("movie", 200)} if workers > 1 else None)
             with mock.patch.object(mod, "PROGRESS_EVERY", 2):
                 out, stats = _run(db, tmdb, workers=workers)
             runs[workers] = (db, tmdb, out, stats)
@@ -319,8 +341,8 @@ class _Response:
 
 
 class _Api:
-    """requests.get as TmdbClient._get sees it: every request recorded with its thread; the first waits (up to
-    2 s) for a second one, which only another thread can ask while it waits."""
+    """requests.get as TmdbClient._get sees it: every request recorded with its thread; the first waits (a gate,
+    up to GATE_TIMEOUT seconds: 0b.2) for a second one, which only another thread can ask while it waits."""
 
     def __init__(self):
         self.lock, self.calls, self.second = threading.Lock(), [], threading.Event()
@@ -330,7 +352,7 @@ class _Api:
             self.calls.append((threading.get_ident(), url))
             first = len(self.calls) == 1
         if first:
-            self.second.wait(timeout=2)
+            self.second.wait(timeout=GATE_TIMEOUT)
         else:
             self.second.set()
         return _Response(copy.deepcopy(MOVIE_US if "/movie/" in url else SHOW_US))
@@ -485,10 +507,12 @@ class MissingTableTest(unittest.TestCase):
 class StopPathTest(unittest.TestCase):
 
     def test_w10_a_stop_asks_nothing_past_the_window(self):
-        # Sixteen titles, 0.2 s each, a 401 on the second: the walk asks the window around it and no further.
+        # Sixteen titles, 0.2 s each, a 401 on the second, which waits until the third is taken up (0b.2): the walk
+        # asks the window around it and no further.
         sixteen = [("movie", t) for t in range(1, 17)]
         db = _SafeDb(sixteen)
-        tmdb = _SafeTmdb(fail={("movie", 2): SystemExit(1)}, delays={title: 0.2 for title in sixteen})
+        tmdb = _SafeTmdb(fail={("movie", 2): SystemExit(1)}, delays={title: 0.2 for title in sixteen},
+                         after_start={("movie", 2): ("movie", 3)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
@@ -502,10 +526,12 @@ class StopPathTest(unittest.TestCase):
         self.assertGreater(max(asked), 2)
 
     def test_w11_the_summary_comes_after_the_titles_in_flight_land(self):
-        # The first title's 401 is read at once, while the second still runs (0.3 s): the run waits for it.
+        # The first title's 401 waits until the second is taken up (0b.2), and is read while the second still runs
+        # (0.3 s): the run waits for it.
         events = _Events()
         db = _EventDb(TITLES, events=events)
-        tmdb = _SafeTmdb(fail={("movie", 100): SystemExit(1)}, delays={("movie", 200): 0.3})
+        tmdb = _SafeTmdb(fail={("movie", 100): SystemExit(1)}, delays={("movie", 200): 0.3},
+                         after_start={("movie", 100): ("movie", 200)})
         out = _EventOut(events)
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
@@ -523,9 +549,10 @@ class StopPathTest(unittest.TestCase):
 class RefusedKeyTest(unittest.TestCase):
 
     def test_w5_a_401_in_a_worker_counts_the_titles_before_it_and_holds_the_cursor_before_it(self):
-        # 200 is held back, so 300 (the 401) and 400 finish while the walk still waits for 200.
+        # 200 waits until 400 has finished (a gate: 0b.2), so 400 is done while the walk still waits for 200, before
+        # it reads 300's 401.
         db = _SafeDb(TITLES)
-        tmdb = _SafeTmdb(fail={("movie", 300): SystemExit(1)}, delays={("movie", 200): 0.3})
+        tmdb = _SafeTmdb(fail={("movie", 300): SystemExit(1)}, after={("movie", 200): ("movie", 400)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
             mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
@@ -537,7 +564,7 @@ class RefusedKeyTest(unittest.TestCase):
                           summary["workers"]), ("3", "0", "movie:200", "4", "4"))
         self.assertEqual(db.state.get(mod.CURSOR_KEY), {"media_type": "movie", "after": 200})
         self.assertIn("[REGIONS] ERROR: TMDb refused the key (401) — stopping with the cursor at movie:200.", out)
-        self.assertNotIn(("tv", 50), tmdb.asked)                           # nothing past the chunk is asked
+        self.assertNotIn(("tv", 50), tmdb.asked)                           # the shows' page is never read
         # Positive control: a title past the 401 did finish in its worker — asked and written — and was still
         # neither counted (processed=3) nor passed by the cursor.
         self.assertIn(("movie", 400), tmdb.asked)
