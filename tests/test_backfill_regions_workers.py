@@ -16,7 +16,8 @@ The fakes are B1–B4's (tests/test_backfill_regions.py), subclassed with one
 lock around every request, clock advance and append, since several threads
 now share them; B1–B4's own fakes are unchanged. Where a control needs titles
 to finish or be taken up in a given order, a gate in the fake makes that
-order (0b.2), so no control rests on a timing margin. Run from the repo root:
+order (0b.2, 0b.3), so no assertion on the walk rests on a timing margin.
+Run from the repo root:
     python -m unittest discover -s tests -t . -v
 """
 
@@ -109,16 +110,21 @@ class _Writer:
         return self.db.query_class(self.db, name)
 
 
-GATE_TIMEOUT = 10      # seconds a gated title waits for its other title before it goes on anyway
+GATE_TIMEOUT = 10      # seconds a gated title waits for its other titles before it goes on anyway
+
+
+def _others(gate):
+    """A gate's other titles: one title, or a list of them (0b.3)."""
+    return gate if isinstance(gate, list) else [gate]
 
 
 class _SafeTmdb(_Tmdb):
     """B1–B4's _Tmdb behind one lock; `delays` holds a title back (real seconds, before the lock), and `done`
     records the order titles finished in, `started` the order they were taken up, `threads` the threads that
-    asked. A gate (0b.2) holds a title until another one has finished (`after`) or has been taken up
-    (`after_start`): an order a control needs, made by the fake instead of hoped for from the scheduler. A gate
-    gives up after GATE_TIMEOUT seconds, so a walk that never takes the other title up fails its assertions
-    instead of hanging."""
+    asked. A gate (0b.2) holds a title until another one — or each of a list (0b.3) — has finished (`after`) or
+    has been taken up (`after_start`; a title taken up is running and can no longer be cancelled): an order an
+    assertion needs, made by the fake instead of hoped for from the scheduler. A gate gives up after GATE_TIMEOUT
+    seconds, so a walk that never takes the other title up fails its assertions instead of hanging."""
 
     def __init__(self, *args, delays=None, after=None, after_start=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -132,9 +138,11 @@ class _SafeTmdb(_Tmdb):
             self.started.append(title)
             self.changed.notify_all()
             if title in self.after_start:
-                self.changed.wait_for(lambda: self.after_start[title] in self.started, timeout=GATE_TIMEOUT)
+                self.changed.wait_for(lambda: all(o in self.started for o in _others(self.after_start[title])),
+                                      timeout=GATE_TIMEOUT)
             if title in self.after:
-                self.changed.wait_for(lambda: self.after[title] in self.done, timeout=GATE_TIMEOUT)
+                self.changed.wait_for(lambda: all(o in self.done for o in _others(self.after[title])),
+                                      timeout=GATE_TIMEOUT)
         real_time.sleep(self.delays.get(title, 0))
         with self.lock:
             self.threads.add(threading.get_ident())
@@ -507,12 +515,14 @@ class MissingTableTest(unittest.TestCase):
 class StopPathTest(unittest.TestCase):
 
     def test_w10_a_stop_asks_nothing_past_the_window(self):
-        # Sixteen titles, 0.2 s each, a 401 on the second, which waits until the third is taken up (0b.2): the walk
-        # asks the window around it and no further.
+        # Sixteen titles, 0.2 s each, a 401 on the second, which waits until the third and the fourth are taken up
+        # (0b.2, 0b.3): the walk asks the window around it, in order, and no further. Without the fourth in the
+        # gate, a fourth still pending at the stop is cancelled — never asked, as the walk promises — while a
+        # fifth, submitted once the first is read, may already run: [1, 2, 3, 5].
         sixteen = [("movie", t) for t in range(1, 17)]
         db = _SafeDb(sixteen)
         tmdb = _SafeTmdb(fail={("movie", 2): SystemExit(1)}, delays={title: 0.2 for title in sixteen},
-                         after_start={("movie", 2): ("movie", 3)})
+                         after_start={("movie", 2): [("movie", 3), ("movie", 4)]})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             mod.run(db, tmdb, clock=_Clock(), sleep=lambda s: None, workers=4, make_db=db.factory)
