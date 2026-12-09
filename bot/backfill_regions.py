@@ -69,6 +69,14 @@ SUMMARY: processed, release_date_rows, certification_rows, no_data, missing,
 errors, budget_hit, cursor (type:tmdb_id), titles_left (best-effort exact
 count; `unknown` when it fails), titles_per_s, workers.
 
+THE WALK'S ARGUMENTS (B5.12): what differs between this backfill and
+backfill_translations.py is a Walk — the fetch, the write, the tables the
+fail-fast reads and their migration, the cursor key, the row counts' names
+(stats, take, the SUMMARY), the failure line, the write's name in a stop or a
+retry line, the log prefix and the pool's thread name. run() takes one
+(REGIONS_WALK by default), so one walker serves both; everything above holds
+for either.
+
 Requires TMDB_API_KEY, SUPABASE_URL and SUPABASE_KEY. It never writes media.
 
 Run via (HUMANS ONLY — it writes to the production database):
@@ -80,6 +88,7 @@ import sys
 import threading
 import time
 from collections import deque
+from typing import Callable, NamedTuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -102,6 +111,33 @@ PROGRESS_EVERY = 1000
 _ATTEMPTS, _RETRY_DELAYS = 3, (2, 4)   # the house's transient retry (supabase_client)
 DEFAULT_REGIONS_WORKERS = 8
 MAX_REGIONS_WORKERS = 16
+
+
+class Walk(NamedTuple):
+    """What one backfill's walk names (B5.12): the regional backfill's
+    machinery takes it as an argument, so one walker serves `regions` and
+    `translations`."""
+    prefix: str                     # the log prefix: "[REGIONS]"
+    thread_name: str                # the pool's thread name prefix
+    cursor_key: str                 # bot_state's key for the cursor
+    tables: tuple[str, ...]         # the tables the fail-fast reads, in order
+    migration: str                  # the migration a missing table names
+    fetch: Callable                 # (tmdb, tmdb_id, media_type) -> payload: ONE TMDb request
+    write: Callable                 # (db, media_id, media_type, payload, counts=) -> rows; raises on failure
+    row_counts: tuple[str, ...]     # the names `write` counts under, as the SUMMARY prints them
+    failure: Callable               # (exc) -> the failure line's text
+    write_name: str                 # the write in a stop or a retry line: "the regional write"
+
+
+def _regional_payload(tmdb, tmdb_id: int, media_type: str):
+    return tmdb.get_regional_payload(tmdb_id, media_type)
+
+
+REGIONS_WALK = Walk(prefix="[REGIONS]", thread_name="regions", cursor_key=CURSOR_KEY,
+                    tables=(RELEASE_DATES_TABLE, CERTIFICATIONS_TABLE), migration=REGIONS_MIGRATION,
+                    fetch=_regional_payload, write=write_regional_info,
+                    row_counts=("release_date_rows", "certification_rows"), failure=regional_failure,
+                    write_name="the regional write")
 
 
 class _Stop(Exception):
@@ -135,14 +171,14 @@ def _transient(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_RPC_ERRORS) or str(getattr(exc, "code", None)) in _TRANSIENT_RPC_CODES
 
 
-def _retrying(what: str, attempt: int, exc: BaseException, sleep) -> None:
+def _retrying(walk: Walk, what: str, attempt: int, exc: BaseException, sleep) -> None:
     delay = _RETRY_DELAYS[attempt - 1]
-    print(f"[REGIONS] {what} failed ({type(exc).__name__}, attempt {attempt} of {_ATTEMPTS}) — "
+    print(f"{walk.prefix} {what} failed ({type(exc).__name__}, attempt {attempt} of {_ATTEMPTS}) — "
           f"retrying in {delay} s", flush=True)
     sleep(delay)
 
 
-def _call(what: str, fn, sleep):
+def _call(walk: Walk, what: str, fn, sleep):
     """One database call, with the house's retry of transient failures. A
     missing table is a _Stop marked missing; anything else that persists is a
     _Stop."""
@@ -154,7 +190,7 @@ def _call(what: str, fn, sleep):
                 raise _Stop(what, exc, missing=True) from None
             if not _transient(exc) or attempt >= _ATTEMPTS:
                 raise _Stop(what, exc, missing=False) from None
-            _retrying(what, attempt, exc, sleep)
+            _retrying(walk, what, attempt, exc, sleep)
 
 
 def _landed(before: dict, attempt: dict) -> dict:
@@ -164,7 +200,7 @@ def _landed(before: dict, attempt: dict) -> dict:
     return {key: max(before.get(key, 0), attempt.get(key, 0)) for key in before.keys() | attempt.keys()}
 
 
-def _write(db, row: dict, media_type: str, payload, sleep) -> tuple[dict, BaseException | None]:
+def _write(walk: Walk, db, row: dict, media_type: str, payload, sleep) -> tuple[dict, BaseException | None]:
     """One title's write, retried while the failure is transient: the rows
     that landed over its attempts (_landed), and the last attempt's error
     (None when it landed). A missing table is a _Stop."""
@@ -172,19 +208,19 @@ def _write(db, row: dict, media_type: str, payload, sleep) -> tuple[dict, BaseEx
     for attempt in range(1, _ATTEMPTS + 1):
         counts: dict = {}
         try:
-            write_regional_info(db, row["id"], media_type, payload, counts=counts)
+            walk.write(db, row["id"], media_type, payload, counts=counts)
             return _landed(landed, counts), None
         except Exception as exc:
             landed = _landed(landed, counts)
             if is_missing_table(exc):
-                raise _Stop(f"the regional write of {media_type}/{row['tmdb_id']}", exc, missing=True) from None
+                raise _Stop(f"{walk.write_name} of {media_type}/{row['tmdb_id']}", exc, missing=True) from None
             if not _transient(exc) or attempt >= _ATTEMPTS:
                 return landed, exc
-            _retrying(f"the regional write of {media_type}/{row['tmdb_id']}", attempt, exc, sleep)
+            _retrying(walk, f"{walk.write_name} of {media_type}/{row['tmdb_id']}", attempt, exc, sleep)
     return {}, None   # unreachable: the last attempt returns
 
 
-def _title(tmdb, db, row: dict, media_type: str, sleep) -> dict:
+def _title(walk: Walk, tmdb, db, row: dict, media_type: str, sleep) -> dict:
     """One title: its TMDb payload, then its rows through *db*. The outcome
     the walk reads in tmdb_id order: `missing` (a 404), `written` (a payload
     came, so a write was tried), `counts` (the rows that landed) and `error`
@@ -193,7 +229,7 @@ def _title(tmdb, db, row: dict, media_type: str, sleep) -> dict:
     from a worker where the walk reads the title's result."""
     outcome = {"missing": False, "written": False, "counts": {}, "error": None}
     try:
-        payload = tmdb.get_regional_payload(int(row["tmdb_id"]), media_type)
+        payload = walk.fetch(tmdb, int(row["tmdb_id"]), media_type)
     except requests.HTTPError as exc:
         response = getattr(exc, "response", None)
         if response is not None and response.status_code == 404:
@@ -206,83 +242,85 @@ def _title(tmdb, db, row: dict, media_type: str, sleep) -> dict:
         return outcome
     if payload is not None:
         outcome["written"] = True
-        outcome["counts"], outcome["error"] = _write(db, row, media_type, payload, sleep)
+        outcome["counts"], outcome["error"] = _write(walk, db, row, media_type, payload, sleep)
     return outcome
 
 
-def _page(db, media_type: str, after: int, sleep) -> list[dict]:
-    response = _call("the read of media", lambda: (
+def _page(walk: Walk, db, media_type: str, after: int, sleep) -> list[dict]:
+    response = _call(walk, "the read of media", lambda: (
         db.client.table("media").select("id, tmdb_id, media_type").eq("media_type", media_type)
         .gt("tmdb_id", after).order("tmdb_id").limit(PAGE_SIZE).execute()), sleep)
     return response.data or []
 
 
-def _titles_left(db, position: dict, sleep) -> str:
+def _titles_left(walk: Walk, db, position: dict, sleep) -> str:
     """Titles after the cursor (best-effort; `unknown` when a count fails)."""
     try:
         left = 0
         for media_type in TYPES[TYPES.index(position["media_type"]):]:
             after = position["after"] if media_type == position["media_type"] else 0
-            response = _call("the count of media", lambda: (
+            response = _call(walk, "the count of media", lambda: (
                 db.client.table("media").select("id", count="exact").eq("media_type", media_type)
                 .gt("tmdb_id", after).limit(1).execute()), sleep)
             left += response.count or 0
         return str(left)
     except _Stop as stop:
-        print(f"[REGIONS] {stop.what} failed — titles_left unknown ({regional_failure(stop.exc)})", flush=True)
+        print(f"{walk.prefix} {stop.what} failed — titles_left unknown ({walk.failure(stop.exc)})", flush=True)
         return "unknown"
 
 
-def _say_stop(stop: _Stop) -> None:
+def _say_stop(walk: Walk, stop: _Stop) -> None:
     if stop.missing:
-        print(f"[REGIONS] ERROR: {stop.what}: the server has no public.{RELEASE_DATES_TABLE} or "
-              f"public.{CERTIFICATIONS_TABLE} — apply {REGIONS_MIGRATION}.", flush=True)
+        tables = " or ".join(f"public.{table}" for table in walk.tables)
+        print(f"{walk.prefix} ERROR: {stop.what}: the server has no {tables} — apply {walk.migration}.", flush=True)
     else:
-        print(f"[REGIONS] ERROR: {stop.what} failed: {regional_failure(stop.exc)}", flush=True)
+        print(f"{walk.prefix} ERROR: {stop.what} failed: {walk.failure(stop.exc)}", flush=True)
 
 
 def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_TIME_BUDGET_MIN, workers: int = 1,
-        make_db=None) -> dict:
+        make_db=None, walk: Walk = REGIONS_WALK) -> dict:
     """The walk. *clock* returns the current instant (aware UTC) and *sleep*
     stands in for time.sleep; both injected by tests. *workers* threads share
     *tmdb* (and its one limiter); each writes through its own client, made by
-    *make_db* once per thread — required when *workers* is above 1. Returns
-    the stats, with `failed` set (a reason) when the run is red."""
+    *make_db* once per thread — required when *workers* is above 1. *walk*
+    names what this backfill fetches, writes, checks and prints (B5.12;
+    REGIONS_WALK by default). Returns the stats, with `failed` set (a reason)
+    when the run is red."""
     if workers > 1 and make_db is None:
         raise ValueError("run: more than one worker takes make_db, a SupabaseClient per thread")
     started = clock()
     budget = timedelta(minutes=budget_min)
-    stats = {"processed": 0, "release_date_rows": 0, "certification_rows": 0, "no_data": 0, "missing": 0,
+    stats = {"processed": 0, **dict.fromkeys(walk.row_counts, 0), "no_data": 0, "missing": 0,
              "errors": 0, "budget_hit": 0, "failed": None}
 
-    # The fail-fast: both tables, before the cursor and before any TMDb request.
-    for table in (RELEASE_DATES_TABLE, CERTIFICATIONS_TABLE):
+    # The fail-fast: the walk's tables, before the cursor and before any TMDb request.
+    for table in walk.tables:
         try:
-            _call(f"the check of public.{table}",
+            _call(walk, f"the check of public.{table}",
                   lambda table=table: db.client.table(table).select("media_id").limit(1).execute(), sleep)
         except _Stop as stop:
             if stop.missing:
-                print(f"[REGIONS] ERROR: the server has no public.{table} — apply {REGIONS_MIGRATION} "
+                print(f"{walk.prefix} ERROR: the server has no public.{table} — apply {walk.migration} "
                       f"before this backfill (nothing was asked of TMDb).", flush=True)
             else:
-                _say_stop(stop)
+                _say_stop(walk, stop)
             stats["failed"] = stop.what
             return stats
 
     try:
-        raw = _call("the read of the cursor", lambda: db.get_bot_state(CURSOR_KEY), sleep)
+        raw = _call(walk, "the read of the cursor", lambda: db.get_bot_state(walk.cursor_key), sleep)
     except _Stop as stop:
-        _say_stop(stop)
+        _say_stop(walk, stop)
         stats["failed"] = stop.what
         return stats
     if raw is not None and not _is_cursor(raw):
-        print(f"[REGIONS] ERROR: bot_state['{CURSOR_KEY}'] holds a value this script did not write: {raw!r} — "
+        print(f"{walk.prefix} ERROR: bot_state['{walk.cursor_key}'] holds a value this script did not write: {raw!r} — "
               f"expected {{\"media_type\": \"movie\" or \"tv\", \"after\": a tmdb_id ≥ 0}}; stopping before any "
               f"TMDb request.", flush=True)
         stats["failed"] = "the cursor"
         return stats
     position = dict(raw) if raw is not None else {"media_type": TYPES[0], "after": 0}
-    print(f"[REGIONS] cursor: {position['media_type']}:{position['after']}"
+    print(f"{walk.prefix} cursor: {position['media_type']}:{position['after']}"
           f"{'' if raw is not None else ' (none yet: from the first movie)'}; budget {budget_min} min; "
           f"workers {workers}", flush=True)
 
@@ -291,7 +329,7 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
 
     def save(value: dict) -> None:
         if value != saved[0]:
-            _call("the write of the cursor", lambda: db.set_bot_state(CURSOR_KEY, dict(value)), sleep)
+            _call(walk, "the write of the cursor", lambda: db.set_bot_state(walk.cursor_key, dict(value)), sleep)
             saved[0] = dict(value)
 
     streak, error_lines = 0, 0
@@ -302,7 +340,7 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
         """A worker's title, written through its own thread's client (made at its first title)."""
         if getattr(local, "db", None) is None:
             local.db = make_db()
-        return _title(tmdb, local.db, row, media_type, sleep)
+        return _title(walk, tmdb, local.db, row, media_type, sleep)
 
     def take(row: dict, media_type: str, outcome_of) -> bool:
         """One title, read in tmdb_id order as the sequential walk always read
@@ -316,10 +354,9 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
         outcome = outcome_of()
         error, counts = outcome["error"], outcome["counts"]
         stats["missing"] += outcome["missing"]
-        stats["release_date_rows"] += counts.get("release_date_rows", 0)
-        stats["certification_rows"] += counts.get("certification_rows", 0)
-        if outcome["written"] and error is None and not counts.get("release_date_rows") \
-                and not counts.get("certification_rows"):
+        for name in walk.row_counts:
+            stats[name] += counts.get(name, 0)
+        if outcome["written"] and error is None and not any(counts.get(name) for name in walk.row_counts):
             stats["no_data"] += 1
         position = {"media_type": media_type, "after": tmdb_id}
         if error is None:
@@ -330,22 +367,22 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
             streak += 1
             if error_lines < ERROR_LINES_MAX:
                 error_lines += 1
-                print(f"[REGIONS] {media_type}/{tmdb_id}: {regional_failure(error)}", flush=True)
+                print(f"{walk.prefix} {media_type}/{tmdb_id}: {walk.failure(error)}", flush=True)
                 if error_lines == ERROR_LINES_MAX:
-                    print(f"[REGIONS] {ERROR_LINES_MAX} error lines printed; further errors are "
+                    print(f"{walk.prefix} {ERROR_LINES_MAX} error lines printed; further errors are "
                           f"counted, not named", flush=True)
             if streak >= ERRORS_IN_A_ROW_MAX:
-                print(f"[REGIONS] ERROR: {streak} titles failed in a row — TMDb or the database is "
+                print(f"{walk.prefix} ERROR: {streak} titles failed in a row — TMDb or the database is "
                       f"down; stopping with the cursor before them "
                       f"({committed['media_type']}:{committed['after']}).", flush=True)
                 stats["failed"] = "errors in a row"
                 return False
         if stats["processed"] % PROGRESS_EVERY == 0:
-            print(f"[REGIONS] {stats['processed']} title(s) — at {media_type}:{tmdb_id}, "
+            print(f"{walk.prefix} {stats['processed']} title(s) — at {media_type}:{tmdb_id}, "
                   f"{stats['errors']} error(s)", flush=True)
         return True
 
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="regions") if workers > 1 else None
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=walk.thread_name) if workers > 1 else None
     try:
         for media_type in TYPES[TYPES.index(position["media_type"]):]:
             if media_type != position["media_type"]:
@@ -354,13 +391,13 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
                 if clock() - started >= budget:
                     stats["budget_hit"] = 1
                     break
-                rows = _page(db, media_type, position["after"], sleep)
+                rows = _page(walk, db, media_type, position["after"], sleep)
                 if pool is None:                                    # one worker: the sequential walk
                     for row in rows:
                         if clock() - started >= budget:
                             stats["budget_hit"] = 1
                             break
-                        if not take(row, media_type, lambda row=row: _title(tmdb, db, row, media_type, sleep)):
+                        if not take(row, media_type, lambda row=row: _title(walk, tmdb, db, row, media_type, sleep)):
                             break
                 else:                                               # a sliding window of `workers` in flight
                     queue, window = iter(rows), deque()
@@ -390,10 +427,10 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
             if stats["budget_hit"] or stats["failed"]:
                 break
     except _Stop as stop:
-        _say_stop(stop)
+        _say_stop(walk, stop)
         stats["failed"] = stop.what
     except SystemExit as exc:       # TmdbClient._get's 401: TMDb refused TMDB_API_KEY; it exits after this run's cursor
-        print(f"[REGIONS] ERROR: TMDb refused the key (401) — stopping with the cursor at "
+        print(f"{walk.prefix} ERROR: TMDb refused the key (401) — stopping with the cursor at "
               f"{committed['media_type']}:{committed['after']}.", flush=True)
         stats["failed"] = "TMDb refused the key"
         refused = exc
@@ -402,19 +439,20 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
             pool.shutdown(wait=True, cancel_futures=True)           # the titles in flight finish before the SUMMARY
 
     if stats["budget_hit"]:
-        print(f"[REGIONS] time budget of {budget_min} min reached after {stats['processed']} title(s)", flush=True)
+        print(f"{walk.prefix} time budget of {budget_min} min reached after {stats['processed']} title(s)", flush=True)
     try:
         save(committed)                 # at any stop: the budget, a red stop, or the walk's end
     except _Stop as stop:
-        _say_stop(stop)
+        _say_stop(walk, stop)
         stats["failed"] = stats["failed"] or stop.what
     stats["cursor"] = f"{committed['media_type']}:{committed['after']}"
     stats["workers"] = workers
-    stats["titles_left"] = _titles_left(db, committed, sleep)
+    stats["titles_left"] = _titles_left(walk, db, committed, sleep)
     elapsed = (clock() - started).total_seconds()
     per_s = f"{stats['processed'] / elapsed:.1f}" if stats["processed"] and elapsed > 0 else "-"
-    print(f"[REGIONS] SUMMARY processed={stats['processed']} release_date_rows={stats['release_date_rows']} "
-          f"certification_rows={stats['certification_rows']} no_data={stats['no_data']} missing={stats['missing']} "
+    rows = " ".join(f"{name}={stats[name]}" for name in walk.row_counts)
+    print(f"{walk.prefix} SUMMARY processed={stats['processed']} {rows} "
+          f"no_data={stats['no_data']} missing={stats['missing']} "
           f"errors={stats['errors']} budget_hit={stats['budget_hit']} cursor={stats['cursor']} "
           f"titles_left={stats['titles_left']} titles_per_s={per_s} workers={workers}", flush=True)
     if refused is not None:
@@ -422,15 +460,16 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
     return stats
 
 
-def _knob(name: str, default: int, low: int, high: int) -> int:
-    """An integer from the environment, refused (exit 1) outside [low, high]."""
+def _knob(name: str, default: int, low: int, high: int, prefix: str = "[REGIONS]") -> int:
+    """An integer from the environment, refused (exit 1) outside [low, high];
+    *prefix* is the log prefix of the line that says so."""
     raw = os.environ.get(name, str(default))
     try:
         value = int(raw)
     except ValueError:
         value = None
     if value is None or value < low or value > high:
-        print(f"[REGIONS] ERROR: {name} must be between {low} and {high} (got {raw!r}).")
+        print(f"{prefix} ERROR: {name} must be between {low} and {high} (got {raw!r}).")
         sys.exit(1)
     return value
 

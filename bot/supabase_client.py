@@ -125,6 +125,8 @@ Expected schema (create once in the Supabase dashboard / migrations):
         --                                         or {"done": true} once exhausted
         --   backfill_regions_cursor (backfill_regions.py)  {"media_type", "after"}:
         --                                         the last title done (B5.11)
+        --   backfill_translations_cursor (backfill_translations.py)  the same shape,
+        --                                         its own walk's (B5.12)
 
     public.media_related
         media_id           uuid        REFERENCES media(id)  -- the title these are related to
