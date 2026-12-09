@@ -46,8 +46,10 @@ LISTS = ("get_now_playing_movies", "get_trending_movies", "get_on_air_tv", "get_
 SUMMARY_RE = re.compile(
     r"^\[BOT\] SUMMARY discovered=(\d+) new_inserted=(\d+) reverified=(\d+) enriched=(\d+) errors=(\d+) "
     r"dedup_cross_type=(\d+) skipped_other_type=(\d+) cross_type_collisions=(\d+)"
-    # B5.11: the regional counters close the line (tests/test_regional_sites.py reads them).
-    r" release_date_rows=\d+ certification_rows=\d+ regional_errors=\d+$",
+    # B5.11: the regional counters, then B5.12's translation counters, close the line
+    # (tests/test_regional_sites.py and tests/test_translation_sites.py read them).
+    r" release_date_rows=\d+ certification_rows=\d+ regional_errors=\d+"
+    r" translation_rows=\d+ translation_errors=\d+ translation_payload_missing=\d+$",
     re.MULTILINE,
 )
 

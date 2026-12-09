@@ -23,10 +23,11 @@ from datetime import date
 
 import requests
 
-from .tmdb import TmdbClient, regional_append
+from .tmdb import TmdbClient, has_translations, regional_append
 from .omdb import OmdbClient
 from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS,
-                              regional_failure, write_regional_info)
+                              regional_failure, translation_failure, write_regional_info,
+                              write_title_translations)
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
@@ -279,6 +280,12 @@ def main() -> None:
     # regional_errors), never in errors, never a title's failure.
     regional        = {"release_date_rows": 0, "certification_rows": 0}
     regional_errors = 0
+    # B5.12: the Spanish title and synopsis (tmdb.TRANSLATION_LOCALES), written
+    # by Steps 9 and 10 from the detail their own call brings, `translations`
+    # appended last. Best-effort, counted in the SUMMARY: translation_rows (and
+    # one count per locale), translation_errors, and translation_payload_missing
+    # for a detail that answered without the appended key.
+    translation = {"translation_rows": 0, "translation_errors": 0, "translation_payload_missing": 0}
 
     for index, item in enumerate(new_items, start=1):
         title      = item["title"]
@@ -316,13 +323,18 @@ def main() -> None:
         certification_data   = {}
         images_data           = {}
         watch_providers_data  = {}
+        # B5.12: the detail as it answered, for the translations — None until
+        # the call answers, so a failed call (swallowed below, as before)
+        # writes nothing and never another title's text.
+        translations_detail   = None
 
         if media_type == "tv":
             try:
                 detail = tmdb._get(
                     f"/tv/{tmdb_id}",
-                    params={"append_to_response": "content_ratings,images,watch/providers"},
+                    params={"append_to_response": "content_ratings,images,watch/providers,translations"},
                 )
+                translations_detail = detail
                 is_limited_series = detail.get("type") == "Miniseries"
                 status            = detail.get("status")
                 vote_count        = detail.get("vote_count")
@@ -338,8 +350,9 @@ def main() -> None:
             try:
                 detail = tmdb._get(
                     f"/movie/{tmdb_id}",
-                    params={"append_to_response": "release_dates,images,watch/providers"},
+                    params={"append_to_response": "release_dates,images,watch/providers,translations"},
                 )
+                translations_detail = detail
                 status            = detail.get("status")
                 runtime           = detail.get("runtime")
                 vote_count        = detail.get("vote_count")
@@ -414,6 +427,18 @@ def main() -> None:
                 regional_errors += 1
                 print(f"[BOT] Step 9 {title}: regional release dates/certifications failed — "
                       f"{regional_failure(exc)}")
+            # B5.12: the Spanish title and synopsis from the same detail, when
+            # the call answered — on its own, whatever became of the regional
+            # write; a failure is one line and a count.
+            if translations_detail is not None:
+                if not has_translations(translations_detail):
+                    translation["translation_payload_missing"] += 1
+                else:
+                    try:
+                        write_title_translations(db, media_id, media_type, translations_detail, counts=translation)
+                    except Exception as exc:
+                        translation["translation_errors"] += 1
+                        print(f"[BOT] Step 9 {title}: translations failed — {translation_failure(exc)}")
         else:
             step9_failed += 1
         print(f"[BOT] Step 9 {index}/{total}: {title} (status={status or 'unknown'})")
@@ -447,10 +472,12 @@ def main() -> None:
         # separately. A 404 here means the title has been removed from
         # TMDB entirely. Since B5.11 it also appends release_dates (a movie) or
         # content_ratings (a show): the eight countries' release dates and
-        # certifications, at no extra request.
+        # certifications, at no extra request; since B5.12 `translations`, last:
+        # the Spanish title and synopsis.
         try:
             detail = tmdb._get(f"/{media_type}/{tmdb_id}",
-                               params={"append_to_response": f"watch/providers,{regional_append(media_type)}"})
+                               params={"append_to_response":
+                                       f"watch/providers,{regional_append(media_type)},translations"})
         except requests.HTTPError as exc:
             http_status = exc.response.status_code if exc.response is not None else None
             if http_status == 404:
@@ -540,6 +567,18 @@ def main() -> None:
         except Exception as exc:
             regional_errors += 1
             print(f"[BOT] Step 10 {title}: regional release dates/certifications failed — {regional_failure(exc)}")
+
+        # B5.12: the Spanish title and synopsis from the same answer — on its
+        # own, whatever became of the writes above; a failure is one line and
+        # a count, never the title's.
+        if not has_translations(detail):
+            translation["translation_payload_missing"] += 1
+        else:
+            try:
+                write_title_translations(db, media_id, media_type, detail, counts=translation)
+            except Exception as exc:
+                translation["translation_errors"] += 1
+                print(f"[BOT] Step 10 {title}: translations failed — {translation_failure(exc)}")
 
     print(f"[BOT] Step 10 done. {reverified} titles re-verified (providers + popularity/status), {step10_missing} flagged missing, {step10_errors} errors.")
 
@@ -941,7 +980,9 @@ def main() -> None:
         f"dedup_cross_type={len(dedup_cross_type)} skipped_other_type={skipped_other_type} "
         f"cross_type_collisions={cross_type_collisions} "
         f"release_date_rows={regional['release_date_rows']} certification_rows={regional['certification_rows']} "
-        f"regional_errors={regional_errors}"
+        f"regional_errors={regional_errors} "
+        f"translation_rows={translation['translation_rows']} translation_errors={translation['translation_errors']} "
+        f"translation_payload_missing={translation['translation_payload_missing']}"
     )
 
 

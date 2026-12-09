@@ -211,7 +211,7 @@ class _Omdb:
 def _regional_summary(out: str, prefix: str):
     """(release_date_rows, certification_rows, regional_errors) of a SUMMARY line, or None."""
     m = re.search(rf"(?m)^\[{prefix}\] SUMMARY .* release_date_rows=(\d+) certification_rows=(\d+) "
-                  rf"regional_errors=(\d+)$", out)
+                  rf"regional_errors=(\d+) translation_rows=\d+ translation_errors=\d+ translation_payload_missing=\d+$", out)
     return tuple(map(int, m.groups())) if m else None
 
 
@@ -264,9 +264,10 @@ class StepNineTest(unittest.TestCase):
         self.assertEqual(db.regional("media_certifications", "uuid-1399"), SHOW_CERT_ROWS)
         self.assertEqual(db.regional("media_release_dates", "uuid-1399"), set())   # a show has no release dates
         self.assertEqual(_regional_summary(out, "BOT"), (4, 4, 0))
-        # Control: the requests are the ones Step 9 made before B5.11 — one detail call a title, appends unchanged.
-        self.assertEqual(sorted(tmdb.gets), [("/movie/700", "release_dates,images,watch/providers"),
-                                             ("/tv/1399", "content_ratings,images,watch/providers")])
+        # Control: the requests are the ones Step 9 made before B5.11 — one detail call a title, appends unchanged
+        # but for B5.12's `translations`, appended last.
+        self.assertEqual(sorted(tmdb.gets), [("/movie/700", "release_dates,images,watch/providers,translations"),
+                                             ("/tv/1399", "content_ratings,images,watch/providers,translations")])
 
     def test_s6_control_step_9_writes_certification_and_us_release_date_as_before(self):
         db, tmdb = _Db(), _step9_tmdb()
@@ -307,8 +308,8 @@ class StepTenTest(unittest.TestCase):
         out = _run_nightly(db, tmdb)
 
         self.assertEqual([p for p, _ in tmdb.gets], ["/movie/550", "/tv/1399"])   # ONE request a title
-        self.assertEqual(tmdb.appends("/movie/550"), [{"watch/providers", "release_dates"}])
-        self.assertEqual(tmdb.appends("/tv/1399"), [{"watch/providers", "content_ratings"}])
+        self.assertEqual(tmdb.appends("/movie/550"), [{"watch/providers", "release_dates", "translations"}])
+        self.assertEqual(tmdb.appends("/tv/1399"), [{"watch/providers", "content_ratings", "translations"}])
         self.assertEqual(db.regional("media_release_dates", "uuid-550"), MOVIE_DATE_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-550"), MOVIE_CERT_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-1399"), SHOW_CERT_ROWS)
@@ -364,8 +365,8 @@ class SyncChangesTest(unittest.TestCase):
         out = _run_changes(db, tmdb)
 
         self.assertEqual([p for p, _ in tmdb.gets], ["/movie/550", "/tv/1399"])
-        self.assertEqual(tmdb.appends("/movie/550"), [{"watch/providers", "release_dates"}])
-        self.assertEqual(tmdb.appends("/tv/1399"), [{"watch/providers", "content_ratings"}])
+        self.assertEqual(tmdb.appends("/movie/550"), [{"watch/providers", "release_dates", "translations"}])
+        self.assertEqual(tmdb.appends("/tv/1399"), [{"watch/providers", "content_ratings", "translations"}])
         self.assertEqual(db.regional("media_release_dates", "uuid-550"), MOVIE_DATE_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-550"), MOVIE_CERT_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-1399"), SHOW_CERT_ROWS)
@@ -427,7 +428,7 @@ class EnrichmentTest(unittest.TestCase):
                                "/tv/1399": {"content_ratings": SHOW_RATINGS}})
         out = _run_enrich(db, tmdb)
 
-        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates"), ("/tv/1399", "content_ratings")])
+        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates,translations"), ("/tv/1399", "content_ratings,translations")])
         self.assertEqual(db.regional("media_release_dates", "uuid-101"), MOVIE_DATE_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-101"), MOVIE_CERT_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-102"), SHOW_CERT_ROWS)
@@ -442,7 +443,7 @@ class EnrichmentTest(unittest.TestCase):
         tmdb = _Tmdb(payloads={"/movie/101/release_dates": MOVIE_DATES}, fail={"/movie/101"})
         out = _run_enrich(db, tmdb)
 
-        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates"), ("/movie/101/release_dates", None)])
+        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates,translations"), ("/movie/101/release_dates", None)])
         self.assertEqual(db.regional("media_release_dates", "uuid-101"), MOVIE_DATE_ROWS)
         self.assertEqual(db.regional("media_certifications", "uuid-101"), MOVIE_CERT_ROWS)
         self.assertEqual(_regional_summary(out, "ENRICH"), (4, 2, 0))
@@ -468,7 +469,7 @@ class EnrichmentTest(unittest.TestCase):
         tmdb = _Tmdb(fail={"/movie/101", "/movie/101/release_dates"})
         out = _run_enrich(db, tmdb)
 
-        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates"), ("/movie/101/release_dates", None)])
+        self.assertEqual(tmdb.gets, [("/movie/101", "release_dates,translations"), ("/movie/101/release_dates", None)])
         self.assertEqual(len(_failed_lines(out)), 1, out)
         self.assertEqual(_regional_summary(out, "ENRICH"), (0, 0, 1))
         self.assertEqual(db.upserts, [])                             # nothing written, nothing asked twice

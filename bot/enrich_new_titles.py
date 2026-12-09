@@ -60,8 +60,9 @@ from datetime import datetime, timezone
 import httpx  # supabase's own transport (installed with it): its errors are the dropped-connection class
 import requests
 
-from .tmdb import TmdbClient, regional_append
-from .supabase_client import SupabaseClient, regional_failure, write_regional_info
+from .tmdb import TmdbClient, has_translations, regional_append
+from .supabase_client import (SupabaseClient, regional_failure, translation_failure, write_regional_info,
+                              write_title_translations)
 from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
@@ -236,6 +237,11 @@ def main() -> None:
         "release_date_rows":  0,
         "certification_rows": 0,
         "regional_errors":    0,
+        # B5.12: Step 6c's rows (and one count per locale), failures, and
+        # details that answered without the appended translations (never in errors).
+        "translation_rows":            0,
+        "translation_errors":          0,
+        "translation_payload_missing": 0,
     }
     enriched_count = 0
 
@@ -267,12 +273,14 @@ def main() -> None:
         # Since B5.11 this call — the one detail call every row gets — also
         # appends release_dates (a movie) or content_ratings (a show): the
         # payload Step 6 reads its certification from and Step 6b writes the
-        # eight countries from. base_ok says it came back.
+        # eight countries from. base_ok says it came back. Since B5.12 it also
+        # appends `translations`, last: Step 6c writes the Spanish title and
+        # synopsis from it.
         base_detail: dict = {}
         base_ok = False
         try:
             base_detail = tmdb._get(f"/{media_type}/{tmdb_id}",
-                                    params={"append_to_response": regional_append(media_type)})
+                                    params={"append_to_response": f"{regional_append(media_type)},translations"})
             base_ok = True
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 404:
@@ -458,6 +466,23 @@ def main() -> None:
                 stats["regional_errors"] += 1
                 print(f"[ENRICH]   regions: failed — {regional_failure(exc)}")
 
+        # ── Step 6c: Translations (B5.12) ────────────────────────────────
+        # The Spanish title and synopsis from Step 0's answer, `translations`
+        # appended. When Step 0 failed there is no request of its own: the
+        # next sync or the backfill brings them. Best-effort: a failure is one
+        # line and a count, and never sets row_had_error.
+        if base_ok:
+            if not has_translations(base_detail):
+                stats["translation_payload_missing"] += 1
+            else:
+                try:
+                    n = write_title_translations(db, media_id, media_type, base_detail, counts=stats)
+                    if n:
+                        print(f"[ENRICH]   translations: {n} locale(s)")
+                except Exception as exc:
+                    stats["translation_errors"] += 1
+                    print(f"[ENRICH]   translations: failed — {translation_failure(exc)}")
+
         # ── Step 7: Runtime (movies only) ───────────────────────────────
         if media_type == "movie" and not row.get("runtime"):
             try:
@@ -564,7 +589,9 @@ def main() -> None:
         f"\n[ENRICH] SUMMARY scanned={scanned} enriched={enriched_count} "
         f"missing={stats['missing']} errors={stats['errors']} remaining_null={remaining_null} "
         f"release_date_rows={stats['release_date_rows']} certification_rows={stats['certification_rows']} "
-        f"regional_errors={stats['regional_errors']}"
+        f"regional_errors={stats['regional_errors']} "
+        f"translation_rows={stats['translation_rows']} translation_errors={stats['translation_errors']} "
+        f"translation_payload_missing={stats['translation_payload_missing']}"
     )
 
 
