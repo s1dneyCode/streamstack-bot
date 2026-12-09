@@ -109,8 +109,9 @@ Expected schema (create once in the Supabase dashboard / migrations):
         CHECK (title IS NOT NULL OR overview IS NOT NULL)
         -- RLS lets anon and authenticated SELECT; INSERT/UPDATE/DELETE are
         -- service_role's. Parsed by tmdb.py's title_translations from the
-        -- detail answer with `translations` appended (the original title for
-        -- a title whose original language is the locale's), written by
+        -- detail answer with `translations` appended (a locale with no title
+        -- of its own takes the original title when the title's original
+        -- language is the locale's; one with its own title keeps it), written by
         -- upsert_translations through write_title_translations: upsert only,
         -- on the primary key, never a delete. media.title and media.overview
         -- stay English: they are the app's fallback.
