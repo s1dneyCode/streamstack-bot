@@ -99,6 +99,22 @@ Expected schema (create once in the Supabase dashboard / migrations):
         -- later decision. media.us_release_date and media.certification
         -- (US only) are written exactly as before.
 
+    public.media_translations        -- B5.12: media_traducciones_20261209_2_migracion.sql
+        media_id   uuid        NOT NULL REFERENCES media(id) ON DELETE CASCADE
+        locale     text        NOT NULL CHECK (locale ~ '^[a-z]{2}-[A-Z]{2}$')  -- tmdb.TRANSLATION_LOCALES
+        title      text        CHECK (NULL or non-blank)
+        overview   text        CHECK (NULL or non-blank)
+        updated_at timestamptz NOT NULL DEFAULT now()  -- now on every write
+        PRIMARY KEY (media_id, locale)
+        CHECK (title IS NOT NULL OR overview IS NOT NULL)
+        -- RLS lets anon and authenticated SELECT; INSERT/UPDATE/DELETE are
+        -- service_role's. Parsed by tmdb.py's title_translations from the
+        -- detail answer with `translations` appended (the original title for
+        -- a title whose original language is the locale's), written by
+        -- upsert_translations through write_title_translations: upsert only,
+        -- on the primary key, never a delete. media.title and media.overview
+        -- stay English: they are the app's fallback.
+
     public.bot_state
         key        text  PRIMARY KEY
         value      jsonb
@@ -134,7 +150,7 @@ import httpx  # supabase's own transport (installed with it): its errors are the
 
 from supabase import create_client, Client
 
-from .tmdb import regional_certifications, regional_release_dates
+from .tmdb import regional_certifications, regional_release_dates, title_translations
 
 _BAYES_M = 500    # minimum votes threshold
 _BAYES_C = 72.07  # global mean score
@@ -339,6 +355,48 @@ def regional_failure(exc: BaseException) -> str:
     code = getattr(exc, "code", None)
     message = str(getattr(exc, "message", None) or exc)[:200]
     return f"{type(exc).__name__}: {message}" + (f" (code {code})" if code is not None else "")
+
+
+# A title's Spanish title and synopsis (B5.12): one table, one migration
+# (written and dry-run by Claude on 9/12, applied by Fran).
+TRANSLATIONS_MIGRATION = "media_traducciones_20261209_2_migracion.sql"
+TRANSLATIONS_TABLE = "media_translations"
+
+
+def write_title_translations(db, media_id: str, media_type: str, detail, counts: dict | None = None) -> int:
+    """
+    One title's text per locale of TRANSLATION_LOCALES (B5.12) — the one call
+    of the four sites (the nightly's Steps 9 and 10, sync_changes' refresh,
+    the enrichment) and of backfill_translations.py, on write_regional_info's
+    pattern.
+
+    *detail* is TMDb's detail answer with `translations` appended:
+    tmdb.title_translations parses it, *db*'s upsert_translations writes it.
+    Nothing to write (no Spanish text, or no appended key) makes no request.
+    *media_id* is media.id, the uuid. Returns the rows written. A failed write
+    raises: the caller prints one line (translation_failure) and counts it.
+
+    *counts*, when given, gains the rows once they land: translation_rows in
+    total, and one per locale under the locale's own name («es-MX», «es-ES»).
+    A write that raises adds nothing.
+    """
+    by_locale = title_translations(detail, media_type)
+    counts = counts if counts is not None else {}
+    rows = db.upsert_translations(media_id, by_locale) if by_locale else 0
+    counts["translation_rows"] = counts.get("translation_rows", 0) + rows
+    if rows:
+        for locale in by_locale:
+            counts[locale] = counts.get(locale, 0) + 1
+    return rows
+
+
+def translation_failure(exc: BaseException) -> str:
+    """What the one line of a failed translation write says: the migration to
+    apply when the table is missing; otherwise regional_failure's line (the
+    error's kind, its message cut at 200 characters, and its code)."""
+    if is_missing_table(exc):
+        return f"the server has no public.{TRANSLATIONS_TABLE} — apply {TRANSLATIONS_MIGRATION}"
+    return regional_failure(exc)
 
 
 def _rpc_int(data) -> int:
@@ -810,6 +868,33 @@ class SupabaseClient:
             return 0
         rows = _dedupe_by_conflict_key(rows, ("media_id", "region"))
         self.client.table(CERTIFICATIONS_TABLE).upsert(rows, on_conflict="media_id,region").execute()
+        return len(rows)
+
+    def upsert_translations(self, media_id: str, by_locale: dict[str, dict[str, str | None]] | None) -> int:
+        """
+        Upsert one title's text into public.media_translations (B5.12): one
+        row per locale, from {locale: {"title", "overview"}} as
+        tmdb.title_translations parses it (never a blank field, never a
+        locale with neither: the server's CHECKs refuse both). Both fields go
+        as parsed — one TMDb no longer has is sent as NULL. Conflict key: the
+        primary key (media_id, locale), deduped by it before upserting.
+        updated_at is now on every row, as in upsert_release_dates. Never a
+        delete: a locale that now has neither is not sent, so its old row
+        stays.
+
+        An empty dict writes nothing and makes no request. Returns the rows
+        upserted. Raises on failure.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [
+            {"media_id": media_id, "locale": locale, "title": (fields or {}).get("title"),
+             "overview": (fields or {}).get("overview"), "updated_at": now}
+            for locale, fields in (by_locale or {}).items()
+        ]
+        if not rows:
+            return 0
+        rows = _dedupe_by_conflict_key(rows, ("media_id", "locale"))
+        self.client.table(TRANSLATIONS_TABLE).upsert(rows, on_conflict="media_id,locale").execute()
         return len(rows)
 
     def upload_image(self, bucket: str, path: str, image_bytes: bytes, content_type: str = "image/jpeg",

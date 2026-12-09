@@ -194,6 +194,76 @@ def _certification_for(data, media_type: str, region: str) -> str | None:
     return None
 
 
+# The locales whose title and synopsis are kept (B5.12), in
+# public.media_translations: Latin American Spanish and Spain's. One constant,
+# no second list (Portuguese for BR is a later decision; the table takes it).
+TRANSLATION_LOCALES = ("es-MX", "es-ES")
+_LOCALE = re.compile(r"[a-z]{2}-[A-Z]{2}")   # the server's CHECK: '^[a-z]{2}-[A-Z]{2}$'
+
+
+def has_translations(detail) -> bool:
+    """True when *detail* carries the appended translations (B5.12): the
+    detail call answered `append_to_response=translations` as
+    {"translations": {"translations": [...]}} — a dict holding a list."""
+    appended = detail.get("translations") if isinstance(detail, dict) else None
+    return isinstance(appended, dict) and isinstance(appended.get("translations"), list)
+
+
+def _text(value) -> str | None:
+    """A text field stripped; None when it is not a string, or empty once stripped
+    (the server's CHECK refuses a blank title or overview)."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def title_translations(detail, media_type: str,
+                       locales: tuple[str, ...] = TRANSLATION_LOCALES) -> dict[str, dict[str, str | None]]:
+    """
+    A title's text per locale (B5.12): {locale: {"title", "overview"}}, from
+    the DETAIL answer with `translations` appended — the one payload of the
+    four sites and of backfill_translations.py. Pure: no request.
+
+    Per wanted locale `xx-YY` (*locales*, TRANSLATION_LOCALES by default; one
+    that is not `xx-YY` is never produced), the item is TMDb's FIRST one whose
+    iso_639_1 is xx and whose iso_3166_1 is YY. `title` is its data.title (a
+    movie) or data.name (a show) — never the item's own `name`, which is the
+    LANGUAGE's name («Español») — and `overview` its data.overview; each
+    stripped, and None when empty, blank or not a string.
+
+    THE ORIGINAL-TITLE RULE: when the title is absent and the detail's
+    original_language is xx, the title is the stripped original_title (a
+    movie) or original_name (a show), with or without an item for the locale.
+    TMDb leaves a translated title empty when it equals the original, so a
+    Spanish-original title's Spanish title is its original title, which only
+    the detail carries.
+
+    A locale with neither a title nor an overview is absent. A detail without
+    the appended key (has_translations) gives {}, whatever its language.
+    Taglines, homepages and runtimes are not kept. Malformed input never
+    raises: an item that is not an object is skipped, and a field that is not
+    a string is absent.
+    """
+    if not has_translations(detail):
+        return {}
+    movie = media_type == "movie"
+    items = [item for item in detail["translations"]["translations"] if isinstance(item, dict)]
+    original = _text(detail.get("original_title" if movie else "original_name"))
+    found: dict[str, dict[str, str | None]] = {}
+    for locale in dict.fromkeys(l for l in locales if isinstance(l, str) and _LOCALE.fullmatch(l)):
+        language, country = locale.split("-")
+        item = next((i for i in items if i.get("iso_639_1") == language and i.get("iso_3166_1") == country), None)
+        data = item.get("data") if item is not None else None
+        data = data if isinstance(data, dict) else {}
+        title = _text(data.get("title" if movie else "name"))
+        overview = _text(data.get("overview"))
+        if title is None and detail.get("original_language") == language:
+            title = original
+        if title is not None or overview is not None:
+            found[locale] = {"title": title, "overview": overview}
+    return found
+
+
 class TmdbClient:
     """Thin wrapper around the TMDB REST API."""
 
@@ -1692,6 +1762,19 @@ class TmdbClient:
         """
         kind = "movie" if media_type == "movie" else "tv"
         return self._get(f"/{kind}/{tmdb_id}/{regional_append(media_type)}", quiet_statuses=frozenset({404}))
+
+    def get_translations_payload(self, tmdb_id: int, media_type: str) -> dict:
+        """
+        The detail answer with `translations` appended (B5.12) — the payload
+        title_translations parses, original title at hand — for
+        backfill_translations.py: ONE request, through _get (its limiter, its
+        retries, its 401 rule). Its errors propagate, a 404 among them and
+        quiet: the caller counts it (a title gone from TMDb). The four sites
+        append `translations` to the detail call they already make instead.
+        """
+        kind = "movie" if media_type == "movie" else "tv"
+        return self._get(f"/{kind}/{tmdb_id}", params={"append_to_response": "translations"},
+                         quiet_statuses=frozenset({404}))
 
     def get_watch_providers(self, tmdb_id: int, media_type: str, data: dict | None = None,
                             regions: tuple[str, ...] = CURATED_REGIONS) -> dict[str, dict[str, list[str]]]:
