@@ -282,9 +282,10 @@ def main() -> None:
     regional_errors = 0
     # B5.12: the Spanish title and synopsis (tmdb.TRANSLATION_LOCALES), written
     # by Steps 9 and 10 from the detail their own call brings, `translations`
-    # appended last. Best-effort, counted in the SUMMARY: translation_rows (and
-    # one count per locale), translation_errors, and translation_payload_missing
-    # for a detail that answered without the appended key.
+    # appended last. Best-effort, counted in the SUMMARY: translation_rows,
+    # translation_errors, and translation_payload_missing for a detail that
+    # answered without the appended key. (write_title_translations also adds
+    # one count per locale to this dict; the SUMMARY does not print them.)
     translation = {"translation_rows": 0, "translation_errors": 0, "translation_payload_missing": 0}
 
     for index, item in enumerate(new_items, start=1):

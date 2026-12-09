@@ -24,12 +24,16 @@ one exception is a 404 on the base detail fetch (title removed from TMDB
 entirely) — that sets tmdb_missing_at instead, so the row is never
 retried again rather than looping forever on a title that can't succeed.
 
-Every step except States is skipped when its target is already populated,
-making the script idempotent — safe to re-run without wasting API calls.
+Every step except 6b, 6c and States is skipped when its target is already
+populated, making the script idempotent — safe to re-run without wasting API
+calls. 6b and 6c run on every pass and write what Step 0's payload holds (6b
+makes one request of its own only when Step 0 failed; 6c none).
 
 Steps per title (in order):
   0. Base detail    — existence check; a 404 here flags tmdb_missing_at and
-                       skips the rest of the row (always runs)
+                       skips the rest of the row (always runs). Its call appends
+                       release_dates or content_ratings (B5.11) and, last,
+                       translations (B5.12)
   1. Images         — upload poster + carousel (skipped if poster_url already set)
   2. Trailers       — fetch YouTube trailers from TMDB (skipped if media_trailers rows exist)
   3. Credits        — fetch cast, directors, writers, producers (skipped if media_credits rows exist)
@@ -41,6 +45,12 @@ Steps per title (in order):
                        from the same payload; ONE request for it when Step 0 failed.
                        Best-effort: a failure is one line and a count
                        (SUMMARY regional_errors), never the row's
+  6c. Translations  — the Spanish title and synopsis (B5.12, public.media_translations),
+                       from Step 0's answer; no request of its own, and nothing
+                       when Step 0 failed. Best-effort: a failure is one line and
+                       a count (SUMMARY translation_errors), never the row's; an
+                       answer without the appended key counts
+                       translation_payload_missing
   7. Runtime        — fetch runtime minutes (movies only, skipped if already set)
   8. Genres         — fill genres array (skipped if already set)
   9. States         — update is_streamable_now (always runs, no API call); never writes
