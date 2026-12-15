@@ -35,17 +35,22 @@ Q9 the count read has no fail-fast: a PGRST202, or that message, on the count
 (Q6 to Q9 from the read-only review of B5.13.1: each closes a mutation that
 passed the whole suite on 06300d9.)
 
-Q8b the fail-fast's first test is the code: a PGRST202 under another wording
-    (PostgREST's older one, "Searched for the function ...") ends the run the
-    same way, at once.
+Q8b the fail-fast's first test is the code: a PGRST202 whose message lacks
+    "Could not find the function" (here the text PostgREST puts in the answer's
+    details field, "Searched for the function ...") ends the run the same way,
+    at once.
+Q8c a missing function under a transient code ends the run at once, with no
+    wait and no retry line.
 Q10 the helper hands every failure to fail_fast before it decides to retry:
     two 57014s, then rows, are two calls of fail_fast, each with the code and
-    the message, and the rows.
+    the message and each before that attempt's wait, and the rows.
 Q11 a count the server leaves out (postgrest's APIResponse.count is None) is
     remaining_null=0, as before the retry.
 
 (Q8b, Q10 and Q11 from the second read-only review: each closes a mutation
-that passed the whole suite on e70ae7f.)
+that passed the whole suite on e70ae7f. Q8c and Q10's order from the third:
+fail_fast called only before a raise and after each wait passed the whole
+suite on 1674272.)
 
 Fakes only: tests/test_regional_sites.py's database and TMDb client, with the
 count read scripted; time.sleep and the refresh are recorders. No network, no
@@ -87,8 +92,10 @@ COUNT_CHAIN = [
 MIGRATION_LINE = (f"[ENRICH] ERROR: the server has no public.enrichment_queue {EM_DASH} apply migration "
                   "20261023170000_enrichment_queue_priority_b3.sql before this code runs.")
 NOT_FOUND = "Could not find the function public.enrichment_queue(p_limit) in the schema cache"
-OLD_NOT_FOUND = ("Searched for the function public.enrichment_queue with parameter p_limit or with a single "
-                 "unnamed json/jsonb parameter, but no matches were found in the schema cache.")
+# What PostgREST puts in a PGRST202 answer's details field (tests/test_enrichment_queue.py's MISSING_FUNCTION);
+# the fail-fast reads only the message, so here it stands for a message without "Could not find the function".
+NOT_FOUND_DETAILS = ("Searched for the function public.enrichment_queue with parameter p_limit, "
+                     "but no matches were found in the schema cache.")
 
 
 class _CountQuery(_Query):
@@ -276,8 +283,8 @@ class QueueFailFastTest(unittest.TestCase):
         self.assertEqual(out, "")
 
     def test_q8b_the_code_alone_fails_fast_under_another_wording(self):
-        self.assertNotIn("Could not find the function", OLD_NOT_FOUND)
-        result, client, sleeps, out = _fetch([_postgrest("PGRST202", OLD_NOT_FOUND), ROWS])
+        self.assertNotIn("Could not find the function", NOT_FOUND_DETAILS)
+        result, client, sleeps, out = _fetch([_postgrest("PGRST202", NOT_FOUND_DETAILS), ROWS])
 
         self.assertIsInstance(result, SystemExit)
         self.assertEqual(result.code, 1)
@@ -285,10 +292,24 @@ class QueueFailFastTest(unittest.TestCase):
         self.assertEqual(sleeps, [])
         self.assertEqual(out.splitlines(), [MIGRATION_LINE])
         # Control: the same wording under another code is an ordinary error, propagated at once.
-        other = _postgrest("42883", OLD_NOT_FOUND)
+        other = _postgrest("42883", NOT_FOUND_DETAILS)
         result, client, sleeps, out = _fetch([other, ROWS])
         self.assertIs(result, other)
         self.assertEqual(out, "")
+
+    def test_q8c_a_missing_function_under_a_transient_code_fails_fast_without_waiting(self):
+        result, client, sleeps, out = _fetch([_postgrest("57014", NOT_FOUND), ROWS])
+
+        self.assertIsInstance(result, SystemExit)
+        self.assertEqual(result.code, 1)
+        self.assertEqual(len(client.rpc_calls), 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(out.splitlines(), [MIGRATION_LINE])
+        # Control: the same code with the statement timeout's message is retried, after a wait.
+        result, client, sleeps, out = _fetch([_postgrest("57014", STATEMENT_TIMEOUT), ROWS])
+        self.assertEqual(result, ROWS)
+        self.assertEqual(sleeps, [2])
+        self.assertEqual(out.splitlines(), [_retry_line(1, 2, "queue RPC")])
 
 
 class HelperFailFastTest(unittest.TestCase):
@@ -305,14 +326,16 @@ class HelperFailFastTest(unittest.TestCase):
 
             with mock.patch.object(enrich_new_titles.time, "sleep", sleeps.append), \
                     contextlib.redirect_stdout(io.StringIO()):
-                result = enrich_new_titles._retry_transient(call, "probe",
-                                                            fail_fast=lambda code, message: seen.append((code, message)))
+                # Each call of fail_fast records how many waits came before it.
+                result = enrich_new_titles._retry_transient(
+                    call, "probe", fail_fast=lambda code, message: seen.append((code, message, len(sleeps))))
             return result, seen, sleeps
 
         result, seen, sleeps = run([_postgrest("57014", STATEMENT_TIMEOUT), _postgrest("57014", STATEMENT_TIMEOUT),
                                     ROWS])
         self.assertEqual(result, ROWS)
-        self.assertEqual(seen, [("57014", STATEMENT_TIMEOUT), ("57014", STATEMENT_TIMEOUT)])
+        # Two failures, each seen before its own wait: the first before any, the second after one.
+        self.assertEqual(seen, [("57014", STATEMENT_TIMEOUT, 0), ("57014", STATEMENT_TIMEOUT, 1)])
         self.assertEqual(sleeps, [2, 4])
         # Control: a call that answers at once is no failure, and fail_fast sees nothing.
         result, seen, sleeps = run([ROWS])
