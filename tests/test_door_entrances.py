@@ -356,22 +356,37 @@ def _fixed_date(day: date):
     return _Fixed
 
 
+class _TypedGenresTmdb(_SweepTmdb):
+    """The sweep's fake with TMDb's two genre lists, one per type: TMDb numbers them apart (28 is a movie's
+    Action, 10759 a show's Action & Adventure), so a map read for the wrong type names nothing."""
+
+    def __init__(self, genres_by_type, **kw):
+        super().__init__(**kw)
+        self.genres_by_type = genres_by_type
+
+    def get_genre_map(self, media_type):
+        self.genre_calls.append(media_type)
+        return dict(self.genres_by_type[media_type])
+
+
 class SweepCrossingTest(unittest.TestCase):
     """B5.13.1 - 0c: one run that walks the last movie page and then the first show page. The candidates are
     asked after the walk, when the walk's own media type is already "tv": each providers request must still
-    go to its own item's path."""
+    go to its own item's path, and (0c.2, from the read-only review) each item's genres must still be read
+    from its own type's list."""
 
     TODAY = date(2026, 12, 15)
 
     def test_e9_a_run_that_crosses_from_movies_to_shows_asks_each_item_on_its_own_path(self):
-        movie = _discover(908, "Quiet Silent Film", release_date="1900-06-01")
+        movie = _discover(908, "Quiet Silent Film", release_date="1900-06-01", genre_ids=[28])
         show = {"id": 909, "name": "Quiet New Show", "overview": "About Quiet New Show.", "poster_path": "/909.jpg",
                 "original_language": "en", "vote_count": 10, "vote_average": 6.5, "popularity": 1.0,
-                "first_air_date": "2026-03-01", "genre_ids": [18]}
+                "first_air_date": "2026-03-01", "genre_ids": [10759]}
         pages = {("movie", coverage_sweep.MIN_YEAR, 1): ([movie], 1),       # the last movie page there is
                  ("tv", self.TODAY.year, 1): ([show], 5)}
-        tmdb = _SweepTmdb(pages=pages, genres={18: "Drama"},
-                          payloads={"/movie/908/watch/providers": IN_CHILE, "/tv/909/watch/providers": IN_CHILE})
+        tmdb = _TypedGenresTmdb(genres_by_type={"movie": {28: "Action"}, "tv": {10759: "Action & Adventure"}},
+                                pages=pages,
+                                payloads={"/movie/908/watch/providers": IN_CHILE, "/tv/909/watch/providers": IN_CHILE})
         db = _SweepDb(cursor={"media_type": "movie", "year": coverage_sweep.MIN_YEAR, "page": 1})
         fixed = _fixed_date(self.TODAY)
         with mock.patch.object(coverage_sweep, "date", fixed), mock.patch.object(filters, "date", fixed):
@@ -389,6 +404,12 @@ class SweepCrossingTest(unittest.TestCase):
                          [(908, "movie", "Quiet Silent Film"), (909, "tv", "Quiet New Show")])
         self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "door_asked", "errors"),
                          ("2", "0", "2", "0"))
+        # Each item's genres come from its own type's list, each list read once.
+        self.assertEqual([(r["tmdb_id"], r["genres"]) for r in db.media],
+                         [(908, ["Action"]), (909, ["Action & Adventure"])])
+        self.assertEqual(tmdb.genre_calls, ["movie", "tv"])
+        # Control: the two lists name nothing in common, so a map read for the other type names nothing.
+        self.assertEqual(set(tmdb.genres_by_type["movie"]) & set(tmdb.genres_by_type["tv"]), set())
 
 
 # -- E8: the SUMMARY lines ---------------------------------------------------
