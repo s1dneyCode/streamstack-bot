@@ -34,11 +34,16 @@ DB first — ids already present are skipped outright, only genuinely new
 ones go through the door, and the ones it admits are bare-inserted
 (enriched_at NULL; enrich_new_titles.py fills in the rest once its queue
 serves the row: since the catalogue's floor, 15/12, a row that deserves the
-catalogue or that somebody keeps. A title the door admitted on its providers
-alone does not deserve it on them until a writer records them, and this
-script writes none). The SUMMARY
+catalogue or that somebody keeps). Since B5.14 a title admitted on an ask
+then gets the providers that one request returned, through sync_changes'
+write_entrance_providers, the refresh's own write (the names in
+ALLOWED_PROVIDERS, the rows, is_streamable_now, then the stamp of the
+check); a title admitted without asking gets none, and no request is added
+for it. A write that fails is that title's line and a count; the insert
+stands. The SUMMARY
 counts door_rejected after new_inserted, then door_asked (the providers
-requests made, a failed one included).
+requests made, a failed one included); each of its three SUMMARY lines is
+followed by the ENTRANCE_PROVIDERS line (recorded, with_platforms, errors).
 
 Run via:
     python -m bot.coverage_sweep
@@ -52,10 +57,17 @@ from datetime import date
 from .tmdb import TmdbClient
 from .supabase_client import SupabaseClient
 from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
+from .sync_changes import write_entrance_providers
 
 DEFAULT_SWEEP_PAGES_PER_RUN = 20
 MIN_YEAR = 1900  # oldest release year the sweep walks down to
 MAX_PAGE = 500   # TMDB's hard cap on the `page` param for /discover
+
+
+def _entrance_line(recorded: int, with_platforms: int, errors: int) -> str:
+    """B5.14: the entrance's provider write, on a line of its own right after
+    each SUMMARY line, so that the SUMMARY keeps its keys."""
+    return f"[SWEEP] ENTRANCE_PROVIDERS recorded={recorded} with_platforms={with_platforms} errors={errors}"
 
 
 def load_env() -> dict[str, str]:
@@ -121,12 +133,14 @@ def main() -> None:
         print(f"[SWEEP] ERROR: failed to read discover_cursor — aborting without touching cursor state: {exc}")
         print("[SWEEP] SUMMARY cursor=unknown checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
               "door_asked=0 errors=1 slices_remaining=unknown")
+        print(_entrance_line(0, 0, 0))
         return
 
     if isinstance(cursor, dict) and cursor.get("done"):
         print("[SWEEP] Sweep already complete — idling.")
         print("[SWEEP] SUMMARY cursor=done checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
               "door_asked=0 errors=0 slices_remaining=0")
+        print(_entrance_line(0, 0, 0))
         return
 
     required_keys = {"media_type", "year", "page"}
@@ -211,6 +225,10 @@ def main() -> None:
     new_inserted  = 0
     door_rejected = 0
     door_asked    = 0   # providers requests made by the door, one per "ask" (a failed one included)
+    # B5.14: the providers each title admitted on an ask gets (its ENTRANCE_PROVIDERS line).
+    entrance_recorded       = 0
+    entrance_with_platforms = 0
+    entrance_errors         = 0
 
     for tmdb_id, item_media_type, item in new_candidates:
         try:
@@ -221,6 +239,7 @@ def main() -> None:
             # failure lands in the except below as this candidate's error.
             # (get_watch_providers with no data would swallow it and answer
             # empty lists, which would read as "nowhere to watch".)
+            providers = None
             verdict = door_verdict(item)
             if verdict == DOOR_ASK:
                 door_asked += 1
@@ -254,6 +273,20 @@ def main() -> None:
             if row_id:
                 new_inserted += 1
                 print(f"[SWEEP]   {item_media_type}/{tmdb_id}: inserted bare row — {title!r}")
+                # B5.14: a title admitted on an ask gets the providers that one
+                # request returned, through sync_changes' refresh's own write; one
+                # admitted without asking gets none, and no request is added for
+                # it. A failure is this title's line and a count, and the insert
+                # stands.
+                if providers is not None:
+                    try:
+                        if write_entrance_providers(db, row_id, providers):
+                            entrance_with_platforms += 1
+                        entrance_recorded += 1
+                    except Exception as exc:
+                        entrance_errors += 1
+                        print(f"[SWEEP]   {item_media_type}/{tmdb_id}: inserted, but its providers were not written "
+                              f"{chr(0x2014)} {type(exc).__name__}: {exc}")
             else:
                 errors += 1
         except Exception as exc:
@@ -280,6 +313,7 @@ def main() -> None:
         f"new_inserted={new_inserted} door_rejected={door_rejected} door_asked={door_asked} errors={errors} "
         f"slices_remaining={slices_remaining}"
     )
+    print(_entrance_line(entrance_recorded, entrance_with_platforms, entrance_errors))
 
 
 if __name__ == "__main__":

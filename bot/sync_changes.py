@@ -17,9 +17,14 @@ Changed ids are batch-checked against the DB first, then split two ways:
   - Admitted by the catalogue's door (bot/filters.py) → bare-row insert
     (enriched_at NULL; enrich_new_titles.py fills in the rest once its
     queue serves the row: since the catalogue's floor, 15/12, a row that
-    deserves the catalogue or that somebody keeps. A title the door
-    admitted on its providers alone does not deserve it on them until a
-    writer records them, and this insert writes none). The door's first
+    deserves the catalogue or that somebody keeps), then, since B5.14, the
+    title's providers from the same appended payload, admitted on an "ask"
+    or not, with no request added: write_entrance_providers, through
+    record_providers, the refresh's own write (the names in
+    ALLOWED_PROVIDERS, the streaming_availability rows, is_streamable_now
+    from the US flatrate list, then the stamp of the check). A write that
+    fails is that title's line and a count on the ENTRANCE_PROVIDERS line,
+    printed after the SUMMARY; the insert stands. The door's first
     step reads the detail alone; only an "ask" reads the appended
     providers, and a provider counts only when the app carries it: its
     name, whole, in ALLOWED_PROVIDERS (B5.13.1).
@@ -88,6 +93,48 @@ def load_env() -> dict[str, str]:
             sys.exit(1)
         config[key] = value
     return config
+
+
+def record_providers(db: SupabaseClient, media_id, providers: dict) -> tuple[bool, bool]:
+    """
+    A title's providers, written as the refresh below writes them; since B5.14
+    the two entrances (the new ids below, and coverage_sweep.py) write theirs
+    through it too, so the two cannot drift apart.
+
+    *providers* is TmdbClient.get_watch_providers' shape, {region: {kind:
+    [name, ...]}}. The names kept are the ones in ALLOWED_PROVIDERS, whole;
+    when any is kept, the title's streaming_availability rows are reconciled
+    with them (sync_streaming_providers). Returns (has_providers,
+    is_streamable): whether a name was kept, and whether one is under the US
+    flatrate list, the rule is_streamable_now follows. The caller writes the
+    flag and stamps the check; nothing here does.
+    """
+    providers = {
+        region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
+        for region, kinds in providers.items()
+    }
+
+    has_providers = any(names for kinds in providers.values() for names in kinds.values())
+    is_streamable = False
+    if has_providers:
+        is_streamable = bool(providers.get("US", {}).get("flatrate"))
+        db.sync_streaming_providers(media_id=media_id, providers=providers)
+    return has_providers, is_streamable
+
+
+def write_entrance_providers(db: SupabaseClient, media_id, providers: dict) -> bool:
+    """
+    An entrance's provider write (B5.14), for a title it has just inserted:
+    record_providers, then is_streamable_now when a name was kept, then the
+    stamp of the check (streaming_last_checked), in the refresh's order and
+    with the refresh's rules. Returns whether a name was kept. A failure
+    raises before the stamp; the caller counts it, and the insert stands.
+    """
+    has_providers, is_streamable = record_providers(db, media_id, providers)
+    if has_providers:
+        db.client.table("media").update({"is_streamable_now": is_streamable}).eq("id", media_id).execute()
+    db.update_streaming_last_checked(media_id)
+    return has_providers
 
 
 def _compute_window(db: SupabaseClient, now: datetime) -> tuple[datetime, str, str]:
@@ -206,6 +253,10 @@ def main() -> None:
     new_inserted  = 0
     door_rejected = 0
     errors        = 0
+    # B5.14: the providers each inserted title gets (its ENTRANCE_PROVIDERS line).
+    entrance_recorded       = 0
+    entrance_with_platforms = 0
+    entrance_errors         = 0
 
     for tmdb_id, media_type in new_candidates:
         try:
@@ -232,6 +283,7 @@ def main() -> None:
             # providers the same call appended. A detail that answered without
             # them is this title's error, never a rejection, and is not fetched
             # again.
+            providers = None
             verdict = door_verdict(detail)
             if verdict == DOOR_ASK:
                 raw_providers = detail.get("watch/providers")
@@ -267,6 +319,22 @@ def main() -> None:
             if row_id:
                 new_inserted += 1
                 print(f"[CHANGES]   {media_type}/{tmdb_id}: inserted bare row — {title!r}")
+                # B5.14: every inserted title, admitted on an ask or not, gets
+                # its providers from the payload this one detail call carried
+                # (no request: `or {}` keeps get_watch_providers from asking),
+                # through the refresh's own write. A failure is this title's
+                # line and a count, and the insert stands.
+                try:
+                    if providers is None:
+                        providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type,
+                                                             data=detail.get("watch/providers") or {})
+                    if write_entrance_providers(db, row_id, providers):
+                        entrance_with_platforms += 1
+                    entrance_recorded += 1
+                except Exception as exc:
+                    entrance_errors += 1
+                    print(f"[CHANGES]   {media_type}/{tmdb_id}: inserted, but its providers were not written — "
+                          f"{type(exc).__name__}: {exc}")
             else:
                 errors += 1
         except Exception as exc:
@@ -329,15 +397,9 @@ def main() -> None:
         try:
             raw_providers = detail.get("watch/providers") or {}
             providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type, data=raw_providers)
-            providers = {
-                region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
-                for region, kinds in providers.items()
-            }
-
-            has_providers = any(names for kinds in providers.values() for names in kinds.values())
-            if has_providers:
-                is_streamable = bool(providers.get("US", {}).get("flatrate"))
-                db.sync_streaming_providers(media_id=media_id, providers=providers)
+            # The names kept, the rows and the flag's rule: record_providers,
+            # the one write the entrances share since B5.14.
+            has_providers, is_streamable = record_providers(db, media_id, providers)
 
             popularity   = detail.get("popularity")
             tmdb_score   = round((detail.get("vote_average") or 0) * 10)
@@ -463,6 +525,11 @@ def main() -> None:
         f"translation_rows={translation['translation_rows']} translation_errors={translation['translation_errors']} "
         f"translation_payload_missing={translation['translation_payload_missing']}"
     )
+    # B5.14: the entrance's provider write, on a line of its own so that the
+    # SUMMARY keeps its keys: titles written and stamped, those with a name kept,
+    # and those whose write failed.
+    print(f"[CHANGES] ENTRANCE_PROVIDERS recorded={entrance_recorded} with_platforms={entrance_with_platforms} "
+          f"errors={entrance_errors}")
 
 
 if __name__ == "__main__":
