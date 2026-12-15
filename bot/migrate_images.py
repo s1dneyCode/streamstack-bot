@@ -67,7 +67,8 @@ def _full_image_url(path: str) -> str:
 
     Duplicated from enrich_new_titles.py rather than imported — that module
     is left untouched so its own first-time-hosting behavior can't be
-    affected by this refresh path.
+    affected by this refresh path. Since B5.14 migrate_poster builds its
+    address with it too.
     """
     if not path:
         return ""
@@ -130,11 +131,18 @@ def refresh_poster(db: SupabaseClient, tmdb_id: int, media_id, fresh_tmdb_poster
 
 
 def migrate_poster(db: SupabaseClient, tmdb_id: int, title: str, poster_path: str) -> str | None:
-    """Download poster and upload to Supabase Storage. Returns public URL or None."""
-    if not poster_path:
+    """Download poster and upload to Supabase Storage. Returns public URL or None.
+
+    *poster_path* may be TMDb's relative path (the entrances store "/abc.jpg")
+    or an already-absolute URL: the address is built as refresh_poster builds
+    it (_full_image_url), and a whole one stays as it is (B5.14). Until then
+    the path was downloaded as it came, and a relative one never was.
+    """
+    full_url = _full_image_url(poster_path)
+    if not full_url:
         return None
 
-    image_bytes = download_image(poster_path)
+    image_bytes = download_image(full_url)
     if not image_bytes:
         return None
 
