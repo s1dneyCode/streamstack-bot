@@ -4,7 +4,10 @@ ingestion entry points (bulk_import.py, main.py, sync_changes.py,
 coverage_sweep.py).
 """
 
-from datetime import date
+import re
+from datetime import date, timedelta
+
+from .tmdb import CURATED_REGIONS
 
 # Single source of truth for which original languages the catalog accepts.
 # Previously duplicated as bulk_import.py's function-local _ALLOWED_LANGUAGES
@@ -58,6 +61,122 @@ def passes_sync_quality_filter(item: dict) -> bool:
             pass
 
     return vote_count >= SYNC_MIN_VOTE_COUNT or popularity >= SYNC_MIN_POPULARITY or is_recent
+
+
+# THE CATALOGUE'S DOOR (B5.13). A new title enters only if the app would show
+# it. The bar above let in a title with three votes, a popularity of two, or
+# any release date within 730 days, and that last clause was also true for
+# every FUTURE date (the difference is negative), so a title "released" in
+# 2099 with no votes went in. From August to 14/12 that bar let in 177,345
+# titles, and of the 8,910 that came in the last month only 14 % were titles
+# the app would show. The door is the app's floor, decided on 14/12:
+#
+#   REJECT from the item alone, whatever else is true: no poster_path, an
+#     original_language outside ALLOWED_LANGUAGES, a truthy adult, or a title
+#     (`title`, or a show's `name`) with the spam shape.
+#   ADMIT from the item alone: DOOR_MIN_VOTE_COUNT votes or more; or a release
+#     date AFTER today with popularity DOOR_AWAITED_MIN_POPULARITY or more; or a
+#     release date from DOOR_RECENT_DAYS ago to today, both ends included, with
+#     popularity DOOR_RECENT_MIN_POPULARITY or more.
+#   Otherwise ASK THE PROVIDERS: admit when there is at least one name under
+#     flatrate, rent or buy in at least one of tmdb.CURATED_REGIONS; reject
+#     when there is none.
+#
+# Two steps, so a caller pays for the providers only when the answer needs
+# them: door_verdict() reads the item alone, and only its "ask" needs
+# door_admits_on_providers(). The table that pins it is
+# tests/catalogue_door_cases_20261214.json. Pure: no I/O, and the clock only
+# as the default of `today`, read at call time.
+DOOR_MIN_VOTE_COUNT         = 50
+DOOR_AWAITED_MIN_POPULARITY = 2.0
+DOOR_RECENT_DAYS            = 120
+DOOR_RECENT_MIN_POPULARITY  = 5.0
+
+# The spam shape: three or more ASCII digits, then any run of characters that
+# are not a space (it may be empty), then a dot, then one of the endings, in
+# any letter case. Fifteen TMDb entries vandalised with a site's address in
+# the title match it, and nothing else in the catalog did on 14/12. A gate of
+# its own: two of the fifteen have a provider or 50 votes.
+DOOR_SPAM_ENDINGS    = ("com", "net", "cc", "xyz", "top", "vip")
+DOOR_SPAM_MIN_DIGITS = 3
+_DOOR_SPAM_TITLE = re.compile(
+    rf"[0-9]{{{DOOR_SPAM_MIN_DIGITS},}}[^ ]*\.(?:{'|'.join(DOOR_SPAM_ENDINGS)})",
+    re.IGNORECASE | re.ASCII,
+)
+
+# The provider kinds that count: a subscription, a rental or a purchase.
+DOOR_PROVIDER_KINDS = ("flatrate", "rent", "buy")
+
+# door_verdict's three answers (the table's own words).
+DOOR_ADMIT, DOOR_REJECT, DOOR_ASK = "admit", "reject", "ask"
+
+
+def _door_release_date(item: dict) -> date | None:
+    """release_date or first_air_date, as the old bar reads it; a missing or
+    unparsable one is no date."""
+    raw = item.get("release_date") or item.get("first_air_date")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def door_verdict(item: dict, today: date | None = None) -> str:
+    """The door's first step, from the item alone: DOOR_REJECT, DOOR_ADMIT, or
+    DOOR_ASK (the providers decide). *item* is a /movie|tv detail payload or a
+    /discover list item: the same field names. *today* defaults to
+    date.today(), read at each call."""
+    if today is None:
+        today = date.today()
+
+    if not item.get("poster_path"):
+        return DOOR_REJECT
+    if item.get("original_language") not in ALLOWED_LANGUAGES:
+        return DOOR_REJECT
+    if item.get("adult"):
+        return DOOR_REJECT
+    title = item.get("title") or item.get("name")
+    if isinstance(title, str) and _DOOR_SPAM_TITLE.search(title):
+        return DOOR_REJECT
+
+    vote_count = item.get("vote_count") or 0
+    popularity = item.get("popularity") or 0.0
+    if vote_count >= DOOR_MIN_VOTE_COUNT:
+        return DOOR_ADMIT
+
+    released = _door_release_date(item)
+    if released is not None:
+        if released > today and popularity >= DOOR_AWAITED_MIN_POPULARITY:
+            return DOOR_ADMIT
+        if (today - timedelta(days=DOOR_RECENT_DAYS) <= released <= today
+                and popularity >= DOOR_RECENT_MIN_POPULARITY):
+            return DOOR_ADMIT
+
+    return DOOR_ASK
+
+
+def door_admits_on_providers(providers: dict) -> bool:
+    """The door's second step, for a DOOR_ASK: True when *providers* (the shape
+    TmdbClient.get_watch_providers returns, {region: {kind: [name, ...]}}; a
+    region or a kind not written counts as an empty list) has at least one
+    name under flatrate, rent or buy in at least one of CURATED_REGIONS."""
+    for region in CURATED_REGIONS:
+        kinds = providers.get(region) or {}
+        for kind in DOOR_PROVIDER_KINDS:
+            if any(kinds.get(kind) or ()):
+                return True
+    return False
+
+
+def passes_catalogue_door(item: dict, providers, today: date | None = None) -> bool:
+    """Both steps: the door's answer for *item*, reading *providers* only when
+    the item alone says DOOR_ASK."""
+    verdict = door_verdict(item, today=today)
+    if verdict == DOOR_ASK:
+        return door_admits_on_providers(providers)
+    return verdict == DOOR_ADMIT
 
 
 def build_bare_media_record(

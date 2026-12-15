@@ -1,0 +1,712 @@
+{
+ "about": "The catalogue's door, one row per case. Claude, 14/12/2026. `release_in_days` is the release date counted in days from the test's own `today` (negative = past, 0 = today, null = no date): a movie's date goes under `release_date`, a show's under `first_air_date`. `providers` is sparse and in the shape `TmdbClient.get_watch_providers` returns: a region or a kind that is not written is an empty list. `from_the_item_alone` is the verdict before any provider is read (reject, admit, ask); `expect` is the door's answer with the providers in hand.",
+ "rule": {
+  "known_votes": 50,
+  "awaited_popularity": 2.0,
+  "recent_days": 120,
+  "recent_popularity": 5.0,
+  "regions": [
+   "US",
+   "MX",
+   "BR",
+   "AR",
+   "CL",
+   "CO",
+   "PE",
+   "ES"
+  ],
+  "kinds": [
+   "flatrate",
+   "rent",
+   "buy"
+  ],
+  "spam_endings": [
+   "com",
+   "net",
+   "cc",
+   "xyz",
+   "top",
+   "vip"
+  ],
+  "spam_min_digits": 3
+ },
+ "cases": [
+  {
+   "id": "K1",
+   "why": "known: fifty votes and nowhere to watch",
+   "item": {
+    "media_type": "movie",
+    "title": "Known At Fifty",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 50,
+    "popularity": 1.1,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "K2",
+   "why": "forty-nine votes and nowhere to watch: the providers are asked and have nothing",
+   "item": {
+    "media_type": "movie",
+    "title": "One Vote Short",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.1,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "K3",
+   "why": "forty-nine votes and a subscription in Chile",
+   "item": {
+    "media_type": "movie",
+    "title": "One Vote Short On Netflix",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.1,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "K4",
+   "why": "no votes at all and a rental in the US",
+   "item": {
+    "media_type": "movie",
+    "title": "Nobody Voted",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 0.1,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "US": {
+     "rent": [
+      "Apple TV"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "K5",
+   "why": "no votes and a purchase in Spain",
+   "item": {
+    "media_type": "movie",
+    "title": "Bought In Spain",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 0.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "ES": {
+     "buy": [
+      "Rakuten TV"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "K6",
+   "why": "the old bar's three votes: no longer enough",
+   "item": {
+    "media_type": "movie",
+    "title": "Three Votes",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 3,
+    "popularity": 0.4,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "K7",
+   "why": "the old bar's popularity of two on an old title: no longer enough",
+   "item": {
+    "media_type": "movie",
+    "title": "Popular Once",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 10,
+    "popularity": 2.5,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "A1",
+   "why": "awaited: tomorrow, popularity two",
+   "item": {
+    "media_type": "movie",
+    "title": "Out Tomorrow",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 2.0,
+    "release_in_days": 1,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "A2",
+   "why": "awaited: five years out, popularity 2.2",
+   "item": {
+    "media_type": "movie",
+    "title": "Five Years Out",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 2.2,
+    "release_in_days": 1830,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "A3",
+   "why": "a future date with popularity under two: the providers are asked",
+   "item": {
+    "media_type": "movie",
+    "title": "Out Next Year Quietly",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 1.9,
+    "release_in_days": 400,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "A4",
+   "why": "THE OLD BAR'S FAULT: dated in 2099, no votes, popularity 0.6",
+   "item": {
+    "media_type": "movie",
+    "title": "Dated In 2099",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 0.6,
+    "release_in_days": 26000,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "A5",
+   "why": "a future date, quiet, but already buyable: the providers decide",
+   "item": {
+    "media_type": "movie",
+    "title": "Preorder",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 0.3,
+    "release_in_days": 30,
+    "adult": false
+   },
+   "providers": {
+    "ES": {
+     "buy": [
+      "Rakuten TV"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "R1",
+   "why": "just released: today, popularity five",
+   "item": {
+    "media_type": "movie",
+    "title": "Out Today",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 5.0,
+    "release_in_days": 0,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "R2",
+   "why": "just released: 120 days ago, popularity five (the last day)",
+   "item": {
+    "media_type": "movie",
+    "title": "Day 120",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 12,
+    "popularity": 5.0,
+    "release_in_days": -120,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "R3",
+   "why": "121 days ago, popularity five: one day late",
+   "item": {
+    "media_type": "movie",
+    "title": "Day 121",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 12,
+    "popularity": 5.0,
+    "release_in_days": -121,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "R4",
+   "why": "released a month ago with popularity 4.9: the old bar took anything from the last 730 days",
+   "item": {
+    "media_type": "movie",
+    "title": "Last Month Quietly",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 3,
+    "popularity": 4.9,
+    "release_in_days": -30,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "R5",
+   "why": "released today with popularity two: two is the awaited number, not the released one",
+   "item": {
+    "media_type": "movie",
+    "title": "Out Today Quietly",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 0,
+    "popularity": 2.0,
+    "release_in_days": 0,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "D1",
+   "why": "no release date and 49 votes: neither dated clause applies",
+   "item": {
+    "media_type": "movie",
+    "title": "No Date",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 9.0,
+    "release_in_days": null,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  },
+  {
+   "id": "D2",
+   "why": "no release date and fifty votes",
+   "item": {
+    "media_type": "movie",
+    "title": "No Date Known",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 50,
+    "popularity": 0.0,
+    "release_in_days": null,
+    "adult": false
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "X1",
+   "why": "no poster, whatever else",
+   "item": {
+    "media_type": "movie",
+    "title": "No Poster",
+    "poster_path": null,
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "X2",
+   "why": "an empty poster path is no poster",
+   "item": {
+    "media_type": "movie",
+    "title": "Empty Poster",
+    "poster_path": "",
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "X3",
+   "why": "a language the catalog does not take",
+   "item": {
+    "media_type": "movie",
+    "title": "In Russian",
+    "poster_path": "/p.jpg",
+    "original_language": "ru",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "X4",
+   "why": "adult",
+   "item": {
+    "media_type": "movie",
+    "title": "Adult",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": true
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "X5",
+   "why": "a show whose payload has no adult key at all",
+   "item": {
+    "media_type": "tv",
+    "title": "A Show",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 60,
+    "popularity": 1.0,
+    "release_in_days": -4000
+   },
+   "providers": {},
+   "from_the_item_alone": "admit",
+   "expect": "admit"
+  },
+  {
+   "id": "S1",
+   "why": "the spam shape: digits, more characters, a dot and com",
+   "item": {
+    "media_type": "movie",
+    "title": "Free films 448800𝟵.com tonight",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "S2",
+   "why": "the spam shape in capitals and with Han characters around it",
+   "item": {
+    "media_type": "movie",
+    "title": "看片 55667788.COM 看片",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "S3",
+   "why": "the spam shape with another ending of the six",
+   "item": {
+    "media_type": "movie",
+    "title": "Best site 123456abc.xyz",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 5000,
+    "popularity": 50.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "reject",
+   "expect": "reject"
+  },
+  {
+   "id": "S4",
+   "why": "not spam: digits and no address",
+   "item": {
+    "media_type": "movie",
+    "title": "2001: A Space Odyssey",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "S5",
+   "why": "not spam: an address and no digits",
+   "item": {
+    "media_type": "movie",
+    "title": "Dot.com",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "S6",
+   "why": "not spam: only two digits before the dot",
+   "item": {
+    "media_type": "movie",
+    "title": "Studio 54.com",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "S7",
+   "why": "not spam: a space between the digits and the dot",
+   "item": {
+    "media_type": "movie",
+    "title": "Agent 12345 .com",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "S8",
+   "why": "not spam: an ending that is not one of the six",
+   "item": {
+    "media_type": "movie",
+    "title": "Channel 12345.org",
+    "poster_path": "/p.jpg",
+    "original_language": "en",
+    "vote_count": 49,
+    "popularity": 1.0,
+    "release_in_days": -4000,
+    "adult": false
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "N1",
+   "why": "votes, popularity and date all missing, and a subscription in Chile",
+   "item": {
+    "media_type": "tv",
+    "title": "Bare",
+    "poster_path": "/p.jpg",
+    "original_language": "es",
+    "vote_count": null,
+    "popularity": null,
+    "release_in_days": null
+   },
+   "providers": {
+    "CL": {
+     "flatrate": [
+      "Netflix"
+     ]
+    }
+   },
+   "from_the_item_alone": "ask",
+   "expect": "admit"
+  },
+  {
+   "id": "N2",
+   "why": "votes, popularity and date all missing, and nowhere to watch",
+   "item": {
+    "media_type": "tv",
+    "title": "Bare And Nowhere",
+    "poster_path": "/p.jpg",
+    "original_language": "es",
+    "vote_count": null,
+    "popularity": null,
+    "release_in_days": null
+   },
+   "providers": {},
+   "from_the_item_alone": "ask",
+   "expect": "reject"
+  }
+ ]
+}
