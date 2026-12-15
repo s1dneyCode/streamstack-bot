@@ -125,6 +125,44 @@ _TRANSIENT_QUEUE_CODES = {"503", "520", "521", "522", "523", "524",
 _TRANSIENT_QUEUE_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 
+def _retry_transient(call, what: str, fail_fast=None):
+    """call(), with the queue's retry (B3.1), shared since B5.13.1 with the SUMMARY's count read:
+    up to _QUEUE_ATTEMPTS attempts, _QUEUE_RETRY_DELAYS apart, on a transient failure only
+    (_TRANSIENT_QUEUE_ERRORS, or a code in _TRANSIENT_QUEUE_CODES), one log line per retry naming
+    *what*; after the last attempt, or at once on any other failure, the error propagates.
+    *fail_fast(code, message)*, when given, sees every failure first and may end the run
+    (fetch_queue's missing function)."""
+    for attempt in range(1, _QUEUE_ATTEMPTS + 1):
+        try:
+            return call()
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            message = str(getattr(exc, "message", None) or exc)
+            if fail_fast is not None:
+                fail_fast(code, message)
+            transient = isinstance(exc, _TRANSIENT_QUEUE_ERRORS) or str(code) in _TRANSIENT_QUEUE_CODES
+            if not transient or attempt >= _QUEUE_ATTEMPTS:
+                raise
+            delay = _QUEUE_RETRY_DELAYS[attempt - 1]
+            detail = f"{message[:200]} (code {code})" if code is not None else message[:200]
+            print(
+                f"[ENRICH] {what} failed (attempt {attempt} of {_QUEUE_ATTEMPTS}): "
+                f"{type(exc).__name__}: {detail} — retrying in {delay} s"
+            )
+            time.sleep(delay)
+
+
+def _fail_fast_without_the_queue(code, message: str) -> None:
+    """fetch_queue's fail-fast: PGRST202 or "Could not find the function" means the server has no
+    public.enrichment_queue; one line naming the migration, then exit 1."""
+    if code == "PGRST202" or "Could not find the function" in message:
+        print(
+            "[ENRICH] ERROR: the server has no public.enrichment_queue — apply migration "
+            "20261023170000_enrichment_queue_priority_b3.sql before this code runs."
+        )
+        sys.exit(1)
+
+
 def fetch_queue(db, limit: int) -> list[dict]:
     """This run's titles, from the server, in the order of what the app shows.
 
@@ -154,28 +192,31 @@ def fetch_queue(db, limit: int) -> list[dict]:
     postgrest's client, which retries only GETs; that is still so, which is
     why the retry lives here.)
     """
-    for attempt in range(1, _QUEUE_ATTEMPTS + 1):
-        try:
-            return db.client.rpc("enrichment_queue", {"p_limit": limit}).execute().data or []
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            message = str(getattr(exc, "message", None) or exc)
-            if code == "PGRST202" or "Could not find the function" in message:
-                print(
-                    "[ENRICH] ERROR: the server has no public.enrichment_queue — apply migration "
-                    "20261023170000_enrichment_queue_priority_b3.sql before this code runs."
-                )
-                sys.exit(1)
-            transient = isinstance(exc, _TRANSIENT_QUEUE_ERRORS) or str(code) in _TRANSIENT_QUEUE_CODES
-            if not transient or attempt >= _QUEUE_ATTEMPTS:
-                raise
-            delay = _QUEUE_RETRY_DELAYS[attempt - 1]
-            detail = f"{message[:200]} (code {code})" if code is not None else message[:200]
-            print(
-                f"[ENRICH] queue RPC failed (attempt {attempt} of {_QUEUE_ATTEMPTS}): "
-                f"{type(exc).__name__}: {detail} — retrying in {delay} s"
-            )
-            time.sleep(delay)
+    return _retry_transient(
+        lambda: db.client.rpc("enrichment_queue", {"p_limit": limit}).execute().data or [],
+        "queue RPC",
+        fail_fast=_fail_fast_without_the_queue,
+    )
+
+
+def count_remaining(db) -> int:
+    """The SUMMARY's remaining_null: the titles still waiting for the enrichment (enriched_at IS NULL
+    AND tmdb_missing_at IS NULL), counted by the server: the run's last request to PostgREST, read
+    after every write and before the refresh. Retried (B5.13.1) through _retry_transient, on the
+    queue's failures and with its waits; a count that still fails after the last attempt
+    propagates, as it did before."""
+    return _retry_transient(
+        lambda: (
+            db.client.table("media")
+            .select("id", count="exact")
+            .is_("enriched_at", "null")
+            .is_("tmdb_missing_at", "null")
+            .limit(1)
+            .execute()
+            .count or 0
+        ),
+        "remaining_null count",
+    )
 
 
 def enrich_title_logo(db, tmdb, row: dict, stats: dict) -> bool:
@@ -587,15 +628,7 @@ def main() -> None:
         print(f"[ENRICH] States updated   : {stats['states']}")
 
     # ── Summary ──────────────────────────────────────────────────────────
-    remaining_null = (
-        db.client.table("media")
-        .select("id", count="exact")
-        .is_("enriched_at", "null")
-        .is_("tmdb_missing_at", "null")
-        .limit(1)
-        .execute()
-        .count or 0
-    )
+    remaining_null = count_remaining(db)
     print(
         f"\n[ENRICH] SUMMARY scanned={scanned} enriched={enriched_count} "
         f"missing={stats['missing']} errors={stats['errors']} remaining_null={remaining_null} "
