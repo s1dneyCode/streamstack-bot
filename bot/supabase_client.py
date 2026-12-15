@@ -1303,22 +1303,40 @@ class SupabaseClient:
           - TV released > 90 days ago, not streamable               — every 7 days
 
         COLD lane (cold_slice, default 500, env REVERIFY_COLD_SLICE) — the
-        old non-streamable movie catalog, ordered by popularity_score DESC
-        with NULLS LAST:
+        old non-streamable movie catalog:
           - movies, released > 365d ago, not streamable, not in theatres
             — every 90 days or never checked
+        in two reads that together return at most cold_slice, both on that
+        whole predicate (and tmdb_missing_at IS NULL), no title twice:
+          1. since B5.14, the ones with COLD_LANE_MIN_VOTE_COUNT (50) votes
+             or more, the never-checked first, then the oldest check, then
+             by id;
+          2. only when the first left places free, the rest of the pool by
+             popularity_score DESC with NULLS LAST, then by id (the lane's
+             one order until B5.14).
 
         Why the split: the cold catalog (coverage_sweep's historical
         backfill) enters with streaming_last_checked = NULL, so under the
         old single-queue design it sorted to the very front and flooded out
         hot content — thousands of obscure never-checked old titles
         crowding out the titles whose availability actually changes. The
-        cold lane now gets a reserved, bounded slice instead of the whole
-        queue, and orders by popularity_score so the old movies people
-        might actually search for are drained first. NULLS LAST is
-        deliberate: Postgres defaults DESC to NULLS FIRST, which would
-        refill the lane with exactly the never-scored obscure rows we're
-        trying to deprioritize.
+        cold lane gets a reserved, bounded slice instead of the whole queue.
+
+        Why the first read: an old film that is neither streamable nor in
+        theatres is in the catalogue the app shows mostly by its votes (50 is
+        the door's DOOR_MIN_VOTE_COUNT, filters.py; copied here because
+        filters imports this module), so its providers are the ones a person
+        sees, and the oldest check among them is the stalest answer on a
+        screen. Until B5.14 the lane was ordered by popularity_score alone,
+        to drain first "the old movies people might actually search for";
+        compute_popularity_score does not rank them so: an old film with a
+        handful of votes scores near the top (on 15/12, a 2015 film with one
+        vote, TMDb 60 and popularity 0.5 scored 50.41; one with 10,000 votes,
+        TMDb 85 and popularity 10 scored 42.47), so that order served the
+        least-voted first. The second read
+        keeps it for the places left. NULLS LAST is deliberate there:
+        Postgres defaults DESC to NULLS FIRST, which would refill the lane
+        with the never-scored rows.
 
         Restricting cold to movies loses no coverage — old non-streamable
         TV is already served by the third TV bucket in the hot lane.

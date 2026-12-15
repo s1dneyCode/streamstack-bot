@@ -187,9 +187,13 @@ def fetch_queue(db, limit: int) -> list[dict]:
 
     public.enrichment_queue(p_limit) — migration 20261023170000 — returns the
     same thirteen columns the old table select did, for rows with enriched_at
-    IS NULL AND tmdb_missing_at IS NULL: in US theatres first, then inside a
-    home-rail universe, then by popularity, then newest. PostgREST cannot
-    order by membership in a materialized view, hence a function.
+    IS NULL AND tmdb_missing_at IS NULL that, since the catalogue's floor
+    (15/12, migration 20261215041611), deserve the catalogue
+    (media_deserves_catalogue) or that somebody keeps (media_ids_in_use): in
+    US theatres first, then inside a home-rail universe, then by popularity,
+    then newest. A bare row that is neither is not served, and waits.
+    PostgREST cannot order by membership in a materialized view, hence a
+    function.
 
     FAILS FAST if the function is missing (PostgREST PGRST202, "Could not find
     the function"): one line naming the migration, exit 1 — the load_env()
@@ -208,8 +212,9 @@ def fetch_queue(db, limit: int) -> list[dict]:
     message cut at 200 characters; after the third the error propagates. A retry is safe: enrichment_queue is STABLE
     and has no side effects. Anything else — a 4xx such as 42501 — propagates
     at once. (Until B3.1 this note said the RPC, a POST, is not retried by
-    postgrest's client, which retries only GETs; that is still so, which is
-    why the retry lives here.)
+    postgrest's client, which retries only GETs. That has not been checked
+    against the client requirements.txt pins today, supabase 2.31.0; the
+    retry lives here either way.)
     """
     return _retry_transient(
         lambda: db.client.rpc("enrichment_queue", {"p_limit": limit}).execute().data or [],

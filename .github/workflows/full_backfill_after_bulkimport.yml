@@ -26,9 +26,12 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        # --limit is generous here (vs. the daily 500 default) so a bulk
-        # import's freshly-inserted batch enriches in this one run rather
-        # than trickling in over several days of the regular cron.
+        # --limit is generous here (the scheduled run passes 1000) so the
+        # rows of a bulk import's batch that the queue serves enrich in this
+        # one run rather than trickling in over several days of the regular
+        # cron. Since the catalogue's floor (15/12, migration
+        # 20261215041611) the queue serves only a row that deserves the
+        # catalogue or that somebody keeps; the rest of the batch waits, bare.
         run: python -m bot.enrich_new_titles --limit=5000
 
       - name: 2 - Backfill backdrops

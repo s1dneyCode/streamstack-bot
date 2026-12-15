@@ -11,8 +11,10 @@ row with their profile_path rather than duplicating it.
 Targets titles that have at least one role='cast' credit with
 profile_path IS NULL. That makes the run resumable (a title already
 backfilled drops out of the target set) and skips titles with no credits
-at all — those have never been enriched, and enrich_new_titles.py will
-populate them with profile_path included.
+at all — those have never been enriched, and enrich_new_titles.py
+populates them with profile_path included once its queue serves them:
+since the catalogue's floor (15/12, migration 20261215041611), only a row
+that deserves the catalogue or that somebody keeps.
 
 Run via:
     python -m bot.backfill_cast_photos

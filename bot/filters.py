@@ -16,11 +16,15 @@ from .supabase_client import ALLOWED_PROVIDERS
 # instead of maintaining their own copy.
 ALLOWED_LANGUAGES = {'en', 'es', 'fr', 'de', 'ko', 'ja', 'pt', 'it', 'zh', 'tl'}
 
-# sync_changes.py's quality bar for the daily /changes feed. Deliberately
+# The old bar: until B5.13, sync_changes.py's quality bar for the daily
+# /changes feed (and coverage_sweep.py's). Deliberately
 # much more permissive than bulk_import.py's tiered vote-count filter:
 # /changes surfaces effectively every id TMDB touched that day — including
 # a lot of low-quality/spam titles — not a curated discover list, so this
 # only needs to keep out the obvious junk, not do fine-grained curation.
+# Since B5.13 both entrances go through the catalogue's door below instead,
+# and nothing in bot/ calls this bar (tests/test_door_entrances.py checks
+# it); it stays, untouched, and tests/test_catalogue_door.py pins its text.
 SYNC_MIN_VOTE_COUNT = 3
 SYNC_MIN_POPULARITY = 2.0
 SYNC_RECENCY_DAYS   = 730
