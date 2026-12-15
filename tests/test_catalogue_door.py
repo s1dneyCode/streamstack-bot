@@ -283,26 +283,32 @@ class DoorTest(_DoorTestCase):
                                                       today=TODAY))
 
     def test_d9_a_name_counts_whole_and_exact_in_every_country_and_kind(self):
-        # B5.13.1 - 0a.1, from the read-only review: names the app does not carry, of three shapes, each
-        # alone in every list of every one of the eight countries. A name counts as the writers compare it
-        # (`p in ALLOWED_PROVIDERS`): whole, letter case included.
+        # B5.13.1 - 0a.1, from the read-only review: names the app does not carry, of four shapes (0a.2,
+        # from the second review: a carried name with white space around it), each alone in every list of every
+        # one of the eight countries. A name counts as the writers compare it (`p in ALLOWED_PROVIDERS`):
+        # whole, letter case and white space included.
         asking = _item(BY_ID["K2"])
         carried = supabase_client.ALLOWED_PROVIDERS
         table_names = ["Rakuten TV", "Globoplay", "Netflix Kids"]                      # rows P1, P2, P4
         case_variants = ["netflix", "NETFLIX", "HIDIVE", "apple tv store"]
         part_names = ["Peacock", "Paramount Plus", "Max", "Apple TV", "Amazon", "Netflix Standard"]
+        padded_names = ["Netflix ", " Netflix", " Amazon Video ", "Disney Plus\t"]
+        outside = table_names + case_variants + part_names + padded_names
         # Controls on the names themselves: none is carried; each case variant is a carried name in
-        # another letter case; each part name is inside a carried one.
-        for name in table_names + case_variants + part_names:
+        # another letter case; each part name is inside a carried one; each padded name is a carried one
+        # with white space around it.
+        for name in outside:
             self.assertNotIn(name, carried)
         folded = {name.casefold() for name in carried}
         for name in case_variants:
             self.assertIn(name.casefold(), folded)
         for name in part_names:
             self.assertTrue(any(name in other for other in carried), name)
+        for name in padded_names:
+            self.assertIn(name.strip(), carried)
         for region in CURATED_REGIONS:
             for kind in filters.DOOR_PROVIDER_KINDS:
-                for name in table_names + case_variants + part_names:
+                for name in outside:
                     with self.subTest(region=region, kind=kind, outside=name):
                         self.assertFalse(passes_catalogue_door(asking, {region: {kind: [name]}}, today=TODAY))
                 # Positive control in the same cell: a name the app carries admits.
