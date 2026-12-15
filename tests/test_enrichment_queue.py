@@ -139,7 +139,7 @@ def _main(db, tmdb, argv=("enrich_new_titles",), env=None):
     out = io.StringIO()
     code = None
     environ = {**FAKE_ENV, **(env or {})}
-    with mock.patch.dict(os.environ, environ), \
+    with mock.patch.dict(os.environ, environ, clear=True), \
             mock.patch.object(sys, "argv", list(argv)), \
             mock.patch.object(enrich_new_titles, "SupabaseClient", lambda **kw: db), \
             mock.patch.object(enrich_new_titles, "TmdbClient", lambda **kw: tmdb), \

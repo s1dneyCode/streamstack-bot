@@ -358,7 +358,7 @@ class EnrichStep5Test(_PayloadTestCase):
 
         tmdb = _FakeTmdb(logo=logo)
         luminance = _FakeLuminance(0.8312)
-        with mock.patch.dict(os.environ, FAKE_ENV), \
+        with mock.patch.dict(os.environ, FAKE_ENV, clear=True), \
                 mock.patch.object(sys, "argv", ["enrich_new_titles"]), \
                 mock.patch.object(enrich_new_titles, "SupabaseClient", lambda **kw: db), \
                 mock.patch.object(enrich_new_titles, "TmdbClient", lambda **kw: tmdb), \

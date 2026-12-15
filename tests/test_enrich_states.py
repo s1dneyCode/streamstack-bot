@@ -104,7 +104,7 @@ def _run(row: dict, streaming: bool) -> tuple[_FakeClient, str]:
         },
     )
     out = io.StringIO()
-    with mock.patch.dict(os.environ, FAKE_ENV), \
+    with mock.patch.dict(os.environ, FAKE_ENV, clear=True), \
             mock.patch.object(sys, "argv", ["enrich_new_titles"]), \
             mock.patch.object(enrich_new_titles, "SupabaseClient", lambda **kw: types.SimpleNamespace(client=client)), \
             mock.patch.object(enrich_new_titles, "TmdbClient", lambda **kw: _FakeTmdb()), \
