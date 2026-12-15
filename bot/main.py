@@ -995,6 +995,11 @@ def main() -> None:
 _REFRESH_STEPS = (
     ("Explore + Popular", "select public.refresh_media_explore_universe()"),
     ("Home rails", "select public.refresh_home_rail_universes()"),
+    # B5.13: the two functions pg_cron also runs since 14/12, after the first
+    # two, in its order: what Explore reads with a platform chosen, and what it
+    # reads A to Z.
+    ("Platforms", "select public.refresh_media_platform_universe()"),
+    ("Title order", "select public.refresh_media_title_order()"),
 )
 
 

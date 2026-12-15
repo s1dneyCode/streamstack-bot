@@ -76,6 +76,7 @@ from .supabase_client import (SupabaseClient, regional_failure, translation_fail
 from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
+from .main import refresh_materialized_caches
 
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 BUCKET      = "media-images"
@@ -603,6 +604,13 @@ def main() -> None:
         f"translation_rows={stats['translation_rows']} translation_errors={stats['translation_errors']} "
         f"translation_payload_missing={stats['translation_payload_missing']}"
     )
+
+    # B5.13: the work is done, so rebuild the app's views from it: the SAME
+    # refresh the nightly bot runs (bot/main.py), whose failure never fails a
+    # run. This run is what gives a title its cover, and without it no view
+    # sees that cover before pg_cron's next tick. Its lines keep their [BOT]
+    # prefix; it runs with an empty queue too.
+    refresh_materialized_caches()
 
 
 if __name__ == "__main__":

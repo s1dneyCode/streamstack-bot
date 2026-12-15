@@ -21,6 +21,10 @@ from bot import main as bot_main
 # module's list cannot silently change what these tests expect.
 EXPLORE = "select public.refresh_media_explore_universe()"
 HOME_RAILS = "select public.refresh_home_rail_universes()"
+# B5.13: the two pg_cron runs since 14/12, after the first two, in its order.
+PLATFORMS = "select public.refresh_media_platform_universe()"
+TITLE_ORDER = "select public.refresh_media_title_order()"
+ALL_FOUR = [EXPLORE, HOME_RAILS, PLATFORMS, TITLE_ORDER]
 
 # A stand-in that can never resolve (.invalid), so no test can reach a database.
 FAKE_PASSWORD = "fake-password"
@@ -127,17 +131,20 @@ def _normalised(out: str) -> str:
 
 class RefreshMaterializedCachesTest(unittest.TestCase):
 
-    def test_calls_the_two_db_functions_in_order_and_nothing_else(self):
+    def test_calls_the_four_db_functions_in_order_and_nothing_else(self):
+        # B5.13 (R1): was test_calls_the_two_db_functions_in_order_and_nothing_else.
         fake = _FakePsycopg()
 
         out = _run(fake, FAKE_DSN)
 
-        self.assertEqual(fake.executed, [EXPLORE, HOME_RAILS])
+        self.assertEqual(fake.executed, ALL_FOUR)
         self.assertEqual(fake.connect_calls, [(FAKE_DSN, {"autocommit": True})])
         self.assertEqual(
             _normalised(out),
             "[BOT] Explore + Popular refreshed in Ns.\n"
-            "[BOT] Home rails refreshed in Ns.\n",
+            "[BOT] Home rails refreshed in Ns.\n"
+            "[BOT] Platforms refreshed in Ns.\n"
+            "[BOT] Title order refreshed in Ns.\n",
         )
 
     def test_failing_first_step_still_runs_the_second(self):
@@ -145,24 +152,44 @@ class RefreshMaterializedCachesTest(unittest.TestCase):
 
         out = _run(fake, FAKE_DSN)  # must not raise: a failure never fails the run
 
-        self.assertEqual(fake.executed, [EXPLORE, HOME_RAILS])
+        self.assertEqual(fake.executed, ALL_FOUR)
         self.assertEqual(
             _normalised(out),
             "[BOT] Explore + Popular refresh FAILED after Ns — simulated "
             "failure. Previous data kept.\n"
-            "[BOT] Home rails refreshed in Ns.\n",
+            "[BOT] Home rails refreshed in Ns.\n"
+            "[BOT] Platforms refreshed in Ns.\n"
+            "[BOT] Title order refreshed in Ns.\n",
         )
 
-    def test_failing_last_step_is_logged_and_does_not_raise(self):
-        fake = _FakePsycopg(fail_on={HOME_RAILS})
+    def test_failing_third_step_still_runs_the_fourth_and_never_raises(self):
+        # B5.13 (R2).
+        fake = _FakePsycopg(fail_on={PLATFORMS})
 
-        out = _run(fake, FAKE_DSN)
+        out = _run(fake, FAKE_DSN)  # must not raise
 
-        self.assertEqual(fake.executed, [EXPLORE, HOME_RAILS])
+        self.assertEqual(fake.executed, ALL_FOUR)
         self.assertEqual(
             _normalised(out),
             "[BOT] Explore + Popular refreshed in Ns.\n"
-            "[BOT] Home rails refresh FAILED after Ns — simulated failure. "
+            "[BOT] Home rails refreshed in Ns.\n"
+            "[BOT] Platforms refresh FAILED after Ns — simulated failure. "
+            "Previous data kept.\n"
+            "[BOT] Title order refreshed in Ns.\n",
+        )
+
+    def test_failing_last_step_is_logged_and_does_not_raise(self):
+        fake = _FakePsycopg(fail_on={TITLE_ORDER})
+
+        out = _run(fake, FAKE_DSN)
+
+        self.assertEqual(fake.executed, ALL_FOUR)
+        self.assertEqual(
+            _normalised(out),
+            "[BOT] Explore + Popular refreshed in Ns.\n"
+            "[BOT] Home rails refreshed in Ns.\n"
+            "[BOT] Platforms refreshed in Ns.\n"
+            "[BOT] Title order refresh FAILED after Ns — simulated failure. "
             "Previous data kept.\n",
         )
 
