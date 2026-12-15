@@ -39,7 +39,7 @@ from datetime import date
 
 from .tmdb import TmdbClient
 from .supabase_client import SupabaseClient
-from .filters import passes_sync_quality_filter, build_bare_media_record
+from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 
 DEFAULT_SWEEP_PAGES_PER_RUN = 20
 MIN_YEAR = 1900  # oldest release year the sweep walks down to
@@ -107,12 +107,14 @@ def main() -> None:
         cursor = db.get_bot_state("discover_cursor")
     except Exception as exc:
         print(f"[SWEEP] ERROR: failed to read discover_cursor — aborting without touching cursor state: {exc}")
-        print("[SWEEP] SUMMARY cursor=unknown checked=0 skipped_existing=0 new_inserted=0 errors=1 slices_remaining=unknown")
+        print("[SWEEP] SUMMARY cursor=unknown checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
+              "door_asked=0 errors=1 slices_remaining=unknown")
         return
 
     if isinstance(cursor, dict) and cursor.get("done"):
         print("[SWEEP] Sweep already complete — idling.")
-        print("[SWEEP] SUMMARY cursor=done checked=0 skipped_existing=0 new_inserted=0 errors=0 slices_remaining=0")
+        print("[SWEEP] SUMMARY cursor=done checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
+              "door_asked=0 errors=0 slices_remaining=0")
         return
 
     required_keys = {"media_type", "year", "page"}
@@ -194,11 +196,28 @@ def main() -> None:
     skipped_existing = len(candidates) - len(new_candidates)
     print(f"[SWEEP] {len(candidates)} candidate(s) this run, {skipped_existing} already in DB, {len(new_candidates)} new to check.")
 
-    new_inserted = 0
+    new_inserted  = 0
+    door_rejected = 0
+    door_asked    = 0   # providers requests made by the door, one per "ask" (a failed one included)
 
     for tmdb_id, item_media_type, item in new_candidates:
         try:
-            if not passes_sync_quality_filter(item):
+            # B5.13: the catalogue's door (bot/filters.py) in place of the
+            # permissive bar: a new title enters only if the app would show it.
+            # The first step reads the discover item alone, at no cost; only
+            # an "ask" costs a request, exactly one, through _get, so that a
+            # failure lands in the except below as this candidate's error.
+            # (get_watch_providers with no data would swallow it and answer
+            # empty lists, which would read as "nowhere to watch".)
+            verdict = door_verdict(item)
+            if verdict == DOOR_ASK:
+                door_asked += 1
+                raw_providers = tmdb._get(f"/{item_media_type}/{tmdb_id}/watch/providers")
+                providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=item_media_type,
+                                                     data=raw_providers or {})
+                verdict = DOOR_ADMIT if door_admits_on_providers(providers) else DOOR_REJECT
+            if verdict != DOOR_ADMIT:
+                door_rejected += 1
                 continue
 
             title = item.get("title") or item.get("name")
@@ -246,7 +265,8 @@ def main() -> None:
 
     print(
         f"\n[SWEEP] SUMMARY cursor={cursor_str} checked={checked} skipped_existing={skipped_existing} "
-        f"new_inserted={new_inserted} errors={errors} slices_remaining={slices_remaining}"
+        f"new_inserted={new_inserted} door_rejected={door_rejected} door_asked={door_asked} errors={errors} "
+        f"slices_remaining={slices_remaining}"
     )
 
 

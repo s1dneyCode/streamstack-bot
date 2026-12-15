@@ -58,7 +58,7 @@ import requests
 from .tmdb import TmdbClient, has_translations, regional_append
 from .supabase_client import (SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS, regional_failure,
                               translation_failure, write_regional_info, write_title_translations)
-from .filters import passes_sync_quality_filter, build_bare_media_record
+from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 
 DEFAULT_WINDOW_HOURS = 24
 MAX_WINDOW_DAYS = 14
@@ -190,12 +190,15 @@ def main() -> None:
         f"{len(new_candidates)} new candidate(s) to check."
     )
 
-    new_inserted = 0
-    errors       = 0
+    new_inserted  = 0
+    door_rejected = 0
+    errors        = 0
 
     for tmdb_id, media_type in new_candidates:
         try:
-            detail = tmdb._get(f"/{media_type}/{tmdb_id}")
+            # B5.13: the ONE detail call carries watch/providers, so the door's
+            # second step below costs no request of its own.
+            detail = tmdb._get(f"/{media_type}/{tmdb_id}", params={"append_to_response": "watch/providers"})
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status == 404:
@@ -210,7 +213,24 @@ def main() -> None:
             continue
 
         try:
-            if not passes_sync_quality_filter(detail):
+            # B5.13: the catalogue's door (bot/filters.py) in place of the
+            # permissive bar: a new title enters only if the app would show it.
+            # The first step reads the detail alone; an "ask" reads the
+            # providers the same call appended. A detail that answered without
+            # them is this title's error, never a rejection, and is not fetched
+            # again.
+            verdict = door_verdict(detail)
+            if verdict == DOOR_ASK:
+                raw_providers = detail.get("watch/providers")
+                if not isinstance(raw_providers, dict):
+                    print(f"[CHANGES]   {media_type}/{tmdb_id}: the detail answered without watch/providers; "
+                          f"counted in errors, not as a rejection.")
+                    errors += 1
+                    continue
+                providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type, data=raw_providers)
+                verdict = DOOR_ADMIT if door_admits_on_providers(providers) else DOOR_REJECT
+            if verdict != DOOR_ADMIT:
+                door_rejected += 1
                 continue
 
             title = detail.get("title") or detail.get("name")
@@ -422,7 +442,7 @@ def main() -> None:
 
     print(
         f"\n[CHANGES] SUMMARY checked={checked} skipped_existing={skipped_existing} "
-        f"new_inserted={new_inserted} errors={errors} "
+        f"new_inserted={new_inserted} door_rejected={door_rejected} errors={errors} "
         f"refreshed={refreshed} refresh_missing={refresh_missing} refresh_errors={refresh_errors} "
         f"refresh_type_mismatches={type_mismatches} refresh_cap_dropped={cap_dropped} "
         f"release_date_rows={regional['release_date_rows']} certification_rows={regional['certification_rows']} "

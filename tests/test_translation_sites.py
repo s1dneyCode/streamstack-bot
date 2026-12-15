@@ -58,7 +58,7 @@ STEP10_SHOW = "watch/providers,content_ratings,translations"
 
 BOT_KEYS = ["discovered", "new_inserted", "reverified", "enriched", "errors", "dedup_cross_type", "skipped_other_type",
             "cross_type_collisions", "release_date_rows", "certification_rows", "regional_errors"]
-CHANGES_KEYS = ["checked", "skipped_existing", "new_inserted", "errors", "refreshed", "refresh_missing", "refresh_errors",
+CHANGES_KEYS = ["checked", "skipped_existing", "new_inserted", "door_rejected", "errors", "refreshed", "refresh_missing", "refresh_errors",
                 "refresh_type_mismatches", "refresh_cap_dropped", "release_date_rows", "certification_rows",
                 "regional_errors"]
 ENRICH_KEYS = ["scanned", "enriched", "missing", "errors", "remaining_null", "release_date_rows", "certification_rows",
