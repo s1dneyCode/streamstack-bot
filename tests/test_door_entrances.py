@@ -377,12 +377,13 @@ class SweepCrossingTest(unittest.TestCase):
     type, which names nothing in its own list and is dropped; (0c.4, from the third) the movie's foreign id
     comes first and its own follow, so the walk over the ids goes on past an id it drops and keeps every one
     it knows; (0c.5, from the fourth) the movie's own three are in neither name nor id order, so a walk that
-    sorts them, or keeps only two, is told apart."""
+    sorts them, or keeps only two, is told apart; (0c.6, from the fifth) in neither direction of either, so
+    a walk that sorts them backwards, or reverses them, is told apart too."""
 
     TODAY = date(2026, 12, 15)
 
     def test_e9_a_run_that_crosses_from_movies_to_shows_asks_each_item_on_its_own_path(self):
-        movie = _discover(908, "Quiet Silent Film", release_date="1900-06-01", genre_ids=[10759, 10749, 18, 28])
+        movie = _discover(908, "Quiet Silent Film", release_date="1900-06-01", genre_ids=[10759, 18, 10749, 28])
         show = {"id": 909, "name": "Quiet New Show", "overview": "About Quiet New Show.", "poster_path": "/909.jpg",
                 "original_language": "en", "vote_count": 10, "vote_average": 6.5, "popularity": 1.0,
                 "first_air_date": "2026-03-01", "genre_ids": [10759, 28]}
@@ -414,20 +415,22 @@ class SweepCrossingTest(unittest.TestCase):
         # the item's order. Each type's list is asked for, movie then tv (the run's memo of the two is not
         # pinned here: one item a type asks the same either way).
         self.assertEqual([(r["tmdb_id"], r["genres"]) for r in db.media],
-                         [(908, ["Romance", "Drama", "Action"]), (909, ["Action & Adventure"])])
+                         [(908, ["Drama", "Romance", "Action"]), (909, ["Action & Adventure"])])
         self.assertEqual(tmdb.genre_calls, ["movie", "tv"])
         # Premise of the fixture, not a check of the code: the two lists share no id; the movie's first id is
-        # the show list's and three of its own follow, in neither name nor id order; the show's own id comes
-        # first and the movie list's last.
+        # the show list's and three of its own follow, in neither name nor id order, forwards or backwards; the
+        # show's own id comes first and the movie list's last.
         movie_ids, tv_ids = set(tmdb.genres_by_type["movie"]), set(tmdb.genres_by_type["tv"])
         self.assertEqual(movie_ids & tv_ids, set())
         self.assertEqual([g in tv_ids for g in movie["genre_ids"]], [True, False, False, False])
         self.assertEqual([g in movie_ids for g in movie["genre_ids"]], [False, True, True, True])
         own = [g for g in movie["genre_ids"] if g in movie_ids]
         own_names = [tmdb.genres_by_type["movie"][g] for g in own]
-        self.assertNotEqual(own, sorted(own))
-        self.assertNotEqual(own_names, sorted(own_names))
-        self.assertNotEqual(own_names, [tmdb.genres_by_type["movie"][g] for g in sorted(own)])
+        for reverse in (False, True):
+            self.assertNotEqual(own, sorted(own, reverse=reverse))
+            self.assertNotEqual(own_names, sorted(own_names, reverse=reverse))
+            self.assertNotEqual(own_names, [tmdb.genres_by_type["movie"][g] for g in sorted(own, reverse=reverse)])
+        self.assertNotEqual(own_names, own_names[::-1])
         self.assertEqual([g in tv_ids for g in show["genre_ids"]], [True, False])
         self.assertEqual([g in movie_ids for g in show["genre_ids"]], [False, True])
 
