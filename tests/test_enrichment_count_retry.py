@@ -19,6 +19,21 @@ Q3 a failure outside the retried classes (a 4xx such as 42501, or any other
 Q4 the queue's own retry is untouched: tests/test_enrichment_queue_retry.py
    passes without an edit, and that is the control.
 Q5 one helper, two callers: fetch_queue and the count read each go through it.
+Q6 the count read is the one it was: select("id", count="exact") on media, the
+   two filters enriched_at IS NULL and tmdb_missing_at IS NULL, limit(1), and
+   nothing else, on every attempt.
+Q7 fetch_queue's fail-fast sees every attempt, not only the first: a missing
+   function met after a transient failure (the server restarting into a schema
+   without it) still ends the run with exit 1 and the migration line, after the
+   retry line, and never propagates as an APIError.
+Q8 the fail-fast's second test is the message: "Could not find the function"
+   under another code (42883, or none) ends the run the same way, at once.
+Q9 the count read has no fail-fast: a PGRST202, or that message, on the count
+   propagates as itself, with no migration line (the migration names the queue,
+   which the run has already read).
+
+(Q6 to Q9 from the read-only review of B5.13.1: each closes a mutation that
+passed the whole suite on 06300d9.)
 
 Fakes only: tests/test_regional_sites.py's database and TMDb client, with the
 count read scripted; time.sleep and the refresh are recorders. No network, no
@@ -36,7 +51,7 @@ import unittest
 from unittest import mock
 
 from bot import enrich_new_titles
-from tests.test_enrichment_queue_retry import STATEMENT_TIMEOUT, _postgrest
+from tests.test_enrichment_queue_retry import MISSING_FUNCTION, ROWS, STATEMENT_TIMEOUT, _fetch, _postgrest
 from tests.test_regional_sites import FAKE_ENV, MOVIE_ROW, _enrich_db, _ns, _Query, _Tmdb
 
 EM_DASH = chr(0x2014)
@@ -44,9 +59,21 @@ PAYLOADS = {"/movie/101": {"runtime": 155}}
 REMAINING = 7
 
 
-def _retry_line(attempt: int, delay: int) -> str:
-    return (f"[ENRICH] remaining_null count failed (attempt {attempt} of 3): APIError: {STATEMENT_TIMEOUT} "
+def _retry_line(attempt: int, delay: int, what: str = "remaining_null count") -> str:
+    return (f"[ENRICH] {what} failed (attempt {attempt} of 3): APIError: {STATEMENT_TIMEOUT} "
             f"(code 57014) {EM_DASH} retrying in {delay} s")
+
+
+# The count read as main() has always asked it (its chain before B5.13.1, in bot/enrich_new_titles.py).
+COUNT_CHAIN = [
+    ("select", ("id",), {"count": "exact"}),
+    ("is_", ("enriched_at", "null"), {}),
+    ("is_", ("tmdb_missing_at", "null"), {}),
+    ("limit", (1,), {}),
+]
+MIGRATION_LINE = (f"[ENRICH] ERROR: the server has no public.enrichment_queue {EM_DASH} apply migration "
+                  "20261023170000_enrichment_queue_priority_b3.sql before this code runs.")
+NOT_FOUND = "Could not find the function public.enrichment_queue(p_limit) in the schema cache"
 
 
 class _CountQuery(_Query):
@@ -56,6 +83,7 @@ class _CountQuery(_Query):
         select = self.first("select")
         if self.table == "media" and select is not None and select[2].get("count") == "exact":
             self.db.count_reads.append([op[0] for op in self.ops])
+            self.db.count_chains.append(list(self.ops))
             outcome = self.db.count_outcomes.pop(0)
             if isinstance(outcome, BaseException):
                 raise outcome
@@ -65,7 +93,7 @@ class _CountQuery(_Query):
 
 def _count_db(rows, outcomes):
     db = _enrich_db(rows)
-    db.count_outcomes, db.count_reads = list(outcomes), []
+    db.count_outcomes, db.count_reads, db.count_chains = list(outcomes), [], []
     db.table = lambda name: _CountQuery(db, name)
     return db
 
@@ -164,6 +192,94 @@ class CountRetryTest(_CountRetryTestCase):
         raised, out, sleeps, refreshes = _run(db)
         self.assertIsNone(raised, out)
         self.assertEqual(len(db.count_reads), 2)
+
+
+class CountReadShapeTest(_CountRetryTestCase):
+
+    def _assert_the_count_read(self, chain):
+        # The select and the limit, exactly; the filters as a set (their order is not the contract).
+        self.assertEqual(chain[0], COUNT_CHAIN[0])
+        self.assertEqual(chain[-1], COUNT_CHAIN[-1])
+        self.assertEqual(sorted(chain[1:-1]), sorted(COUNT_CHAIN[1:-1]))
+        # Nothing but those four: no other filter, no order, no second select.
+        self.assertEqual(len(chain), len(COUNT_CHAIN))
+
+    def test_q6_the_count_read_is_the_one_it_was_on_every_attempt(self):
+        self.assertEqual(len(self.clean_db.count_chains), 1)
+        self._assert_the_count_read(self.clean_db.count_chains[0])
+        db = _count_db([MOVIE_ROW], [_postgrest("57014", STATEMENT_TIMEOUT), _postgrest("57014", STATEMENT_TIMEOUT),
+                                     REMAINING])
+        raised, out, sleeps, refreshes = _run(db)
+        self.assertIsNone(raised, out)
+        self.assertEqual(len(db.count_chains), 3)
+        for chain in db.count_chains:
+            self._assert_the_count_read(chain)
+        # Controls: the recorder sees a filter's arguments, and the check refuses a chain that drops a
+        # filter, changes one, or adds one.
+        self.assertIn(("is_", ("tmdb_missing_at", "null"), {}), db.count_chains[0])
+        for wrong in (COUNT_CHAIN[:2] + COUNT_CHAIN[3:],
+                      COUNT_CHAIN[:2] + [("is_", ("tmdb_missing_at", "not.null"), {})] + COUNT_CHAIN[3:],
+                      COUNT_CHAIN[:3] + [("eq", ("media_type", "movie"), {})] + COUNT_CHAIN[3:]):
+            with self.assertRaises(AssertionError):
+                self._assert_the_count_read(wrong)
+
+
+class QueueFailFastTest(unittest.TestCase):
+
+    def test_q7_a_missing_function_after_a_transient_failure_still_fails_fast(self):
+        for transients in (1, 2):
+            with self.subTest(transients=transients):
+                outcomes = [_postgrest("57014", STATEMENT_TIMEOUT) for _ in range(transients)]
+                result, client, sleeps, out = _fetch(outcomes + [MISSING_FUNCTION, ROWS])
+
+                self.assertIsInstance(result, SystemExit)
+                self.assertEqual(result.code, 1)
+                self.assertEqual(len(client.rpc_calls), transients + 1)
+                self.assertEqual(sleeps, [2, 4][:transients])
+                self.assertEqual(out.splitlines(),
+                                 [_retry_line(n, d, "queue RPC") for n, d in ((1, 2), (2, 4))][:transients]
+                                 + [MIGRATION_LINE])
+        # Control: the same transient failures, then rows, are rows.
+        result, client, sleeps, out = _fetch([_postgrest("57014", STATEMENT_TIMEOUT), ROWS])
+        self.assertEqual(result, ROWS)
+        self.assertNotIn("20261023170000", out)
+
+    def test_q8_the_message_alone_fails_fast_under_another_code(self):
+        for error in (_postgrest("42883", NOT_FOUND), RuntimeError(NOT_FOUND)):
+            with self.subTest(error=f"{type(error).__name__} {getattr(error, 'code', '')}"):
+                result, client, sleeps, out = _fetch([error, ROWS])
+
+                self.assertIsInstance(result, SystemExit)
+                self.assertEqual(result.code, 1)
+                self.assertEqual(len(client.rpc_calls), 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(out.splitlines(), [MIGRATION_LINE])
+        # Control: the same code with another message is an ordinary error, propagated at once.
+        other = _postgrest("42883", "operator does not exist: integer = text")
+        result, client, sleeps, out = _fetch([other, ROWS])
+        self.assertIs(result, other)
+        self.assertEqual(out, "")
+
+
+class CountHasNoFailFastTest(_CountRetryTestCase):
+
+    def test_q9_a_missing_function_on_the_count_propagates_as_itself(self):
+        for error in (_postgrest("PGRST202", NOT_FOUND), _postgrest("42883", NOT_FOUND)):
+            with self.subTest(code=error.code):
+                db = _count_db([MOVIE_ROW], [error, REMAINING])
+                raised, out, sleeps, refreshes = _run(db)
+
+                self.assertIs(raised, error)
+                self.assertEqual(len(db.count_reads), 1)
+                self.assertEqual(sleeps, self.clean_sleeps)
+                self.assertNotIn("20261023170000", out)
+                self.assertNotIn(MIGRATION_LINE, out)
+                self.assertIsNone(_summary_line(out))
+                self.assertEqual(refreshes, [])
+        # Control: the very same error on the queue is the fail-fast, line and exit.
+        result, client, sleeps, out = _fetch([_postgrest("PGRST202", NOT_FOUND)])
+        self.assertIsInstance(result, SystemExit)
+        self.assertEqual(out.splitlines(), [MIGRATION_LINE])
 
 
 class OneHelperTest(unittest.TestCase):
