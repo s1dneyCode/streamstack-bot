@@ -13,7 +13,9 @@ tests/test_title_logo_writers.py) runs and passes without a single connect. Cont
 records a connect when the refresh itself is called with that environment.
 
 The sentinel is tests/test_refresh_materialized_caches.py's FAKE_DSN (a fake password and an .invalid
-host), so even a real driver could reach nothing. No network, no clock. Run from the repo root:
+host), so even a real driver could reach nothing. No network. The clock is read and never asserted:
+main() stamps enriched_at with datetime.now(), and the control's refresh times its steps with
+time.monotonic(). Run from the repo root:
     python -m unittest discover -s tests -t . -v
 """
 

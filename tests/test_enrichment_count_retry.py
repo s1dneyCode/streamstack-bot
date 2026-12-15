@@ -35,9 +35,22 @@ Q9 the count read has no fail-fast: a PGRST202, or that message, on the count
 (Q6 to Q9 from the read-only review of B5.13.1: each closes a mutation that
 passed the whole suite on 06300d9.)
 
+Q8b the fail-fast's first test is the code: a PGRST202 under another wording
+    (PostgREST's older one, "Searched for the function ...") ends the run the
+    same way, at once.
+Q10 the helper hands every failure to fail_fast before it decides to retry:
+    two 57014s, then rows, are two calls of fail_fast, each with the code and
+    the message, and the rows.
+Q11 a count the server leaves out (postgrest's APIResponse.count is None) is
+    remaining_null=0, as before the retry.
+
+(Q8b, Q10 and Q11 from the second read-only review: each closes a mutation
+that passed the whole suite on e70ae7f.)
+
 Fakes only: tests/test_regional_sites.py's database and TMDb client, with the
 count read scripted; time.sleep and the refresh are recorders. No network, no
-database, no clock. Run from the repo root:
+database. The clock is read and never asserted: main() stamps enriched_at with
+datetime.now() for the row it works. Run from the repo root:
     python -m unittest discover -s tests -t . -v
 """
 
@@ -74,6 +87,8 @@ COUNT_CHAIN = [
 MIGRATION_LINE = (f"[ENRICH] ERROR: the server has no public.enrichment_queue {EM_DASH} apply migration "
                   "20261023170000_enrichment_queue_priority_b3.sql before this code runs.")
 NOT_FOUND = "Could not find the function public.enrichment_queue(p_limit) in the schema cache"
+OLD_NOT_FOUND = ("Searched for the function public.enrichment_queue with parameter p_limit or with a single "
+                 "unnamed json/jsonb parameter, but no matches were found in the schema cache.")
 
 
 class _CountQuery(_Query):
@@ -259,6 +274,64 @@ class QueueFailFastTest(unittest.TestCase):
         result, client, sleeps, out = _fetch([other, ROWS])
         self.assertIs(result, other)
         self.assertEqual(out, "")
+
+    def test_q8b_the_code_alone_fails_fast_under_another_wording(self):
+        self.assertNotIn("Could not find the function", OLD_NOT_FOUND)
+        result, client, sleeps, out = _fetch([_postgrest("PGRST202", OLD_NOT_FOUND), ROWS])
+
+        self.assertIsInstance(result, SystemExit)
+        self.assertEqual(result.code, 1)
+        self.assertEqual(len(client.rpc_calls), 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(out.splitlines(), [MIGRATION_LINE])
+        # Control: the same wording under another code is an ordinary error, propagated at once.
+        other = _postgrest("42883", OLD_NOT_FOUND)
+        result, client, sleeps, out = _fetch([other, ROWS])
+        self.assertIs(result, other)
+        self.assertEqual(out, "")
+
+
+class HelperFailFastTest(unittest.TestCase):
+
+    def test_q10_fail_fast_sees_every_failure_before_the_retry_is_decided(self):
+        def run(outcomes):
+            outcomes, seen, sleeps = list(outcomes), [], []
+
+            def call():
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            with mock.patch.object(enrich_new_titles.time, "sleep", sleeps.append), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = enrich_new_titles._retry_transient(call, "probe",
+                                                            fail_fast=lambda code, message: seen.append((code, message)))
+            return result, seen, sleeps
+
+        result, seen, sleeps = run([_postgrest("57014", STATEMENT_TIMEOUT), _postgrest("57014", STATEMENT_TIMEOUT),
+                                    ROWS])
+        self.assertEqual(result, ROWS)
+        self.assertEqual(seen, [("57014", STATEMENT_TIMEOUT), ("57014", STATEMENT_TIMEOUT)])
+        self.assertEqual(sleeps, [2, 4])
+        # Control: a call that answers at once is no failure, and fail_fast sees nothing.
+        result, seen, sleeps = run([ROWS])
+        self.assertEqual((result, seen, sleeps), (ROWS, [], []))
+
+
+class CountLeftOutTest(_CountRetryTestCase):
+
+    def test_q11_a_count_the_server_leaves_out_is_zero(self):
+        db = _count_db([MOVIE_ROW], [None])
+        raised, out, sleeps, refreshes = _run(db)
+
+        self.assertIsNone(raised, out)
+        self.assertEqual(_summary_line(out),
+                         self.clean_summary.replace(f" remaining_null={REMAINING} ", " remaining_null=0 "))
+        # Control: the clean run's SUMMARY carries the count the server gave, so the line above changed.
+        self.assertIn(f" remaining_null={REMAINING} ", self.clean_summary)
+        self.assertNotEqual(_summary_line(out), self.clean_summary)
+        self.assertEqual(len(refreshes), 1)
 
 
 class CountHasNoFailFastTest(_CountRetryTestCase):
