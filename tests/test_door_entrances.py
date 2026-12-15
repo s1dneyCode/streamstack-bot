@@ -22,7 +22,10 @@ they ask the door. Each has one case for it (E2): an asking title whose only
 name in Chile is one the app does not carry is a rejection, not an error. And
 E9 (B5.13.1 - 0c) runs the sweep across the movie/show boundary in one run, with
 the sweep's and the door's `date` swapped for a fixed one: an asking item on
-each side, each providers request on its own item's path.
+each side, each providers request on its own item's path. E7 also sends a
+discover item with no genre_ids key: it enters with no genres, never as an
+error (from the sixth read-only review of B5.13.1: item["genre_ids"] in place
+of its default passed all 777 tests on b9ffe14).
 
 Fakes only: tests/test_regional_sites.py's (a TMDb client that answers canned
 payloads by path and records every _get as (path, append_to_response), the
@@ -345,6 +348,17 @@ class CoverageSweepDoorTest(unittest.TestCase):
     def test_e7_the_bare_row_is_the_one_head_builds(self):
         db, tmdb, out = _sweep([ADMITTED, ASKING], providers={903: IN_CHILE})
         self.assertEqual(db.media, [ADMITTED_ROW, ASKING_ROW])
+
+    def test_e7_an_item_without_genre_ids_enters_with_no_genres(self):
+        bare = {key: value for key, value in ADMITTED.items() if key != "genre_ids"}
+        db, tmdb, out = _sweep([bare])
+        self.assertEqual(db.media, [dict(ADMITTED_ROW, genres=[])])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "errors"), ("1", "0"))
+        # Control: the same item with its genre_ids enters with their names.
+        self.assertIn("genre_ids", ADMITTED)
+        db, tmdb, out = _sweep([ADMITTED])
+        self.assertEqual(db.media, [ADMITTED_ROW])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "errors"), ("1", "0"))
 
 
 def _fixed_date(day: date):
