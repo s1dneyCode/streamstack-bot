@@ -32,7 +32,11 @@ fetch again like /changes' bare ids are.
 Every changed id (well, every discover item) is batch-checked against the
 DB first — ids already present are skipped outright, only genuinely new
 ones go through the door, and the ones it admits are bare-inserted
-(enriched_at NULL; enrich_new_titles.py fills in the rest). The SUMMARY
+(enriched_at NULL; enrich_new_titles.py fills in the rest once its queue
+serves the row: since the catalogue's floor, 15/12, a row that deserves the
+catalogue or that somebody keeps. A title the door admitted on its providers
+alone does not deserve it on them until a writer records them, and this
+script writes none). The SUMMARY
 counts door_rejected after new_inserted, then door_asked (the providers
 requests made, a failed one included).
 

@@ -15,8 +15,12 @@ Changed ids are batch-checked against the DB first, then split two ways:
   (B5.13), so the door below costs no request of its own:
   - 404 → never existed in our DB and already gone from TMDB. Nothing to do.
   - Admitted by the catalogue's door (bot/filters.py) → bare-row insert
-    (enriched_at NULL; enrich_new_titles.py fills in the rest). The door's
-    first step reads the detail alone; only an "ask" reads the appended
+    (enriched_at NULL; enrich_new_titles.py fills in the rest once its
+    queue serves the row: since the catalogue's floor, 15/12, a row that
+    deserves the catalogue or that somebody keeps. A title the door
+    admitted on its providers alone does not deserve it on them until a
+    writer records them, and this insert writes none). The door's first
+    step reads the detail alone; only an "ask" reads the appended
     providers, and a provider counts only when the app carries it: its
     name, whole, in ALLOWED_PROVIDERS (B5.13.1).
   - Refused by the door → not inserted, counted in door_rejected.

@@ -1016,11 +1016,16 @@ def refresh_materialized_caches() -> None:
       - public.refresh_home_rail_universes(): media_new_at_home_universe, then
         media_coming_soon_universe.
       - public.refresh_media_platform_universe() (B5.13):
-        media_platform_universe, what Explore reads with a platform chosen.
-      - public.refresh_media_title_order() (B5.13): media_title_order, what
-        Explore reads A to Z, then, since the catalogue's floor (15/12,
-        migration 20261215041611), media_catalogue, which reads it: the
-        titles that deserve the catalogue and have a cover.
+        media_platform_universe, one row per title on any of Explore's
+        platform chips; Explore with a platform chosen reads it joined,
+        since the catalogue's floor (15/12, migration 20261215041611), with
+        media_catalogue.
+      - public.refresh_media_title_order() (B5.13): media_title_order, the
+        store of every title's place in the alphabet, then, since the floor,
+        media_catalogue, which reads it: the titles that deserve the
+        catalogue and have a cover, what Explore reads A to Z, by date or
+        by score, and with a platform chosen. A new cover reaches those
+        lists only once this step has run.
     pg_cron runs all four every 6 h, at :17, :29, :41 and :53. Two callers
     run them too, so the app sees a run's rows now instead of at the next
     tick: the nightly bot, straight after its ingest, and since B5.13 the

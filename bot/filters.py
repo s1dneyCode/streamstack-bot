@@ -209,10 +209,11 @@ def build_bare_media_record(
 ) -> dict:
     """
     Build the common bare-row payload for a brand-new title: enriched_at is
-    left unset (NULL until enrich_new_titles.py's state scan picks it up),
-    is_in_theatres/is_streamable_now default False, and everything else
-    (images, credits, seasons, logos, certifications, runtime) is deferred
-    to enrichment.
+    left unset (NULL until enrich_new_titles.py's queue serves the row: since
+    the catalogue's floor, 15/12, only a row that deserves the catalogue or
+    that somebody keeps), is_in_theatres/is_streamable_now default False,
+    the payload carries no provider, and everything else (images, credits,
+    seasons, logos, certifications, runtime) is deferred to enrichment.
 
     Shared by sync_changes.py (fields extracted from a /movie|tv detail
     payload) and coverage_sweep.py (fields extracted from a /discover list
