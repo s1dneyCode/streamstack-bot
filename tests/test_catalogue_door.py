@@ -282,6 +282,56 @@ class DoorTest(_DoorTestCase):
                 self.assertTrue(passes_catalogue_door(asking, {"CL": {"flatrate": [name, "Netflix"]}},
                                                       today=TODAY))
 
+    def test_d9_a_name_counts_whole_and_exact_in_every_country_and_kind(self):
+        # B5.13.1 - 0a.1, from the read-only review: names the app does not carry, of three shapes, each
+        # alone in every list of every one of the eight countries. A name counts as the writers compare it
+        # (`p in ALLOWED_PROVIDERS`): whole, letter case included.
+        asking = _item(BY_ID["K2"])
+        carried = supabase_client.ALLOWED_PROVIDERS
+        table_names = ["Rakuten TV", "Globoplay", "Netflix Kids"]                      # rows P1, P2, P4
+        case_variants = ["netflix", "NETFLIX", "HIDIVE", "apple tv store"]
+        part_names = ["Peacock", "Paramount Plus", "Max", "Apple TV", "Amazon", "Netflix Standard"]
+        # Controls on the names themselves: none is carried; each case variant is a carried name in
+        # another letter case; each part name is inside a carried one.
+        for name in table_names + case_variants + part_names:
+            self.assertNotIn(name, carried)
+        folded = {name.casefold() for name in carried}
+        for name in case_variants:
+            self.assertIn(name.casefold(), folded)
+        for name in part_names:
+            self.assertTrue(any(name in other for other in carried), name)
+        for region in CURATED_REGIONS:
+            for kind in filters.DOOR_PROVIDER_KINDS:
+                for name in table_names + case_variants + part_names:
+                    with self.subTest(region=region, kind=kind, outside=name):
+                        self.assertFalse(passes_catalogue_door(asking, {region: {kind: [name]}}, today=TODAY))
+                # Positive control in the same cell: a name the app carries admits.
+                with self.subTest(region=region, kind=kind, carried="Netflix"):
+                    self.assertTrue(passes_catalogue_door(asking, {region: {kind: ["Netflix"]}}, today=TODAY))
+
+    def test_d9_a_carried_name_admits_wherever_it_sits_beside_names_that_are_not(self):
+        # B5.13.1 - 0a.1: the carried name in another kind, or another country, than the names the app does
+        # not carry. The door reads every list of every one of the eight, not the first one that has names.
+        asking = _item(BY_ID["K2"])
+        last = CURATED_REGIONS[-1]
+        cases = {
+            "another kind": {"BR": {"flatrate": ["Globoplay"], "rent": ["Amazon Video"]}},
+            "the last kind": {"ES": {"flatrate": ["Rakuten TV"], "rent": ["Rakuten TV"], "buy": ["Apple TV Store"]}},
+            "another country": {"US": {"flatrate": ["Claro video"]}, "CL": {"flatrate": ["Netflix"]}},
+            "the last country": dict({region: {"flatrate": ["Globoplay"]} for region in CURATED_REGIONS[:-1]},
+                                     **{last: {"buy": ["Amazon Video"]}}),
+        }
+        for name, providers in cases.items():
+            with self.subTest(name):
+                self.assertTrue(passes_catalogue_door(asking, providers, today=TODAY))
+            # Control: the same providers without the carried name are a no.
+            stripped = {region: {kind: [n for n in names if n not in supabase_client.ALLOWED_PROVIDERS]
+                                 for kind, names in kinds.items()}
+                        for region, kinds in providers.items()}
+            with self.subTest(name, without_the_carried_name=True):
+                self.assertTrue(any(names for kinds in stripped.values() for names in kinds.values()))
+                self.assertFalse(passes_catalogue_door(asking, stripped, today=TODAY))
+
     def test_d4_the_old_bars_fault_a_future_date_was_recent(self):
         a4 = BY_ID["A4"]
         item = _item(a4)
