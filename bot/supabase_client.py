@@ -164,6 +164,13 @@ _DEFAULT_REVERIFY_LIMIT = 3000
 # reverify budget — see get_titles_to_reverify's two-lane design.
 _DEFAULT_REVERIFY_COLD_SLICE = 500
 
+# The cold lane's first read takes the films with this many votes or more
+# (B5.14): the catalogue's door's own number, filters.DOOR_MIN_VOTE_COUNT, the
+# votes an old film that is not streamable is in the catalogue by. A copy,
+# because filters imports this module and this module must not import filters;
+# tests/test_cold_lane.py pins the two equal.
+COLD_LANE_MIN_VOTE_COUNT = 50
+
 # Page bound for the RT-retry pool. 1000 is a safe PostgREST page size and
 # always exceeds the OMDb daily quota (~950), so quota — not this limit —
 # is the real ceiling on how many titles Step 11b can actually score.
@@ -1417,26 +1424,56 @@ class SupabaseClient:
             hot_results = hot_results[:hot_budget]
 
         # ── COLD lane ────────────────────────────────────────────────────
-        # Old non-streamable catalog movies, popular first. Ordered by
-        # popularity_score DESC with NULLS LAST (nullsfirst=False) —
-        # Postgres defaults DESC to NULLS FIRST, which would refill this
-        # lane with the never-scored obscure backfill it exists to bound.
+        # Old non-streamable catalog movies, in two reads that together
+        # return at most cold_slice (B5.14). Both carry the lane's whole
+        # predicate (_cold_pool).
+        def _cold_pool():
+            return (self.client.table("media").select(cols)
+                .eq("media_type", "movie")
+                .lt("release_date", one_year_ago)
+                .eq("is_streamable_now", False)
+                .eq("is_in_theatres", False)
+                .or_(f"streaming_last_checked.is.null,streaming_last_checked.lt.{ninety_days_ago}")
+                .is_("tmdb_missing_at", "null"))
+
         if cold_slice > 0:
+            # First: the films the catalogue shows, by the door's own number
+            # of votes, the never-checked at the front, then the oldest check.
             try:
-                cold_rows = (self.client.table("media").select(cols)
-                    .eq("media_type", "movie")
-                    .lt("release_date", one_year_ago)
-                    .eq("is_streamable_now", False)
-                    .eq("is_in_theatres", False)
-                    .or_(f"streaming_last_checked.is.null,streaming_last_checked.lt.{ninety_days_ago}")
-                    .is_("tmdb_missing_at", "null")
-                    .order("popularity_score", desc=True, nullsfirst=False)
+                cold_rows = (_cold_pool()
+                    .gte("vote_count", COLD_LANE_MIN_VOTE_COUNT)
+                    .order("streaming_last_checked", desc=False, nullsfirst=True)
                     .order("id")
                     .limit(cold_slice)
                     .execute()).data or []
             except Exception as exc:
-                print(f"[Supabase] Error fetching cold-lane titles to reverify: {exc}")
+                print(f"[Supabase] Error fetching the cold lane's voted titles to reverify: {exc}")
                 cold_rows = []
+
+            # Second, only for the places the first left free: the rest of
+            # the pool in the lane's old order, popularity_score DESC with
+            # NULLS LAST (nullsfirst=False; Postgres defaults DESC to NULLS
+            # FIRST). It asks for the whole slice, not just the places left:
+            # a short first read holds every voted film that is due, and at
+            # most that many of them can sit among these rows, so after
+            # skipping them there are still enough to fill the slice.
+            if len(cold_rows) < cold_slice:
+                try:
+                    rest = (_cold_pool()
+                        .order("popularity_score", desc=True, nullsfirst=False)
+                        .order("id")
+                        .limit(cold_slice)
+                        .execute()).data or []
+                except Exception as exc:
+                    print(f"[Supabase] Error fetching the rest of the cold lane's titles to reverify: {exc}")
+                    rest = []
+                taken = {row["id"] for row in cold_rows}
+                for row in rest:
+                    if len(cold_rows) >= cold_slice:
+                        break
+                    if row["id"] not in taken:
+                        taken.add(row["id"])
+                        cold_rows.append(row)
 
             # Defensive dedup against the hot set. The lanes are disjoint by
             # construction (hot has no old-non-streamable-movie bucket), so
