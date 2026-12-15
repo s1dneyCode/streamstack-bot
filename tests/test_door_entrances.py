@@ -19,7 +19,10 @@ HEAD (55d5d47), written out literally below.
 Since B5.13.1 the door counts a provider only when the app carries it (its
 name, whole, in supabase_client.ALLOWED_PROVIDERS). The entrances do not change:
 they ask the door. Each has one case for it (E2): an asking title whose only
-name in Chile is one the app does not carry is a rejection, not an error.
+name in Chile is one the app does not carry is a rejection, not an error. And
+E9 (B5.13.1 - 0c) runs the sweep across the movie/show boundary in one run, with
+the sweep's and the door's `date` swapped for a fixed one: an asking item on
+each side, each providers request on its own item's path.
 
 Fakes only: tests/test_regional_sites.py's (a TMDb client that answers canned
 payloads by path and records every _get as (path, append_to_response), the
@@ -37,9 +40,11 @@ import os
 import pathlib
 import re
 import unittest
+from datetime import date
 from unittest import mock
 
-from bot import coverage_sweep, sync_changes
+from bot import coverage_sweep, filters, sync_changes
+from bot.filters import DOOR_ASK, door_verdict
 from bot.supabase_client import ALLOWED_PROVIDERS
 from tests.test_regional_sites import CATALOG, FAKE_ENV, OLD_MOVIE, _Db, _run_changes, _Tmdb
 
@@ -340,6 +345,50 @@ class CoverageSweepDoorTest(unittest.TestCase):
     def test_e7_the_bare_row_is_the_one_head_builds(self):
         db, tmdb, out = _sweep([ADMITTED, ASKING], providers={903: IN_CHILE})
         self.assertEqual(db.media, [ADMITTED_ROW, ASKING_ROW])
+
+
+def _fixed_date(day: date):
+    """A `date` whose today() is *day*: swapped into a module so that a test never reads the clock."""
+    class _Fixed(date):
+        @classmethod
+        def today(cls):
+            return cls(day.year, day.month, day.day)
+    return _Fixed
+
+
+class SweepCrossingTest(unittest.TestCase):
+    """B5.13.1 - 0c: one run that walks the last movie page and then the first show page. The candidates are
+    asked after the walk, when the walk's own media type is already "tv": each providers request must still
+    go to its own item's path."""
+
+    TODAY = date(2026, 12, 15)
+
+    def test_e9_a_run_that_crosses_from_movies_to_shows_asks_each_item_on_its_own_path(self):
+        movie = _discover(908, "Quiet Silent Film", release_date="1900-06-01")
+        show = {"id": 909, "name": "Quiet New Show", "overview": "About Quiet New Show.", "poster_path": "/909.jpg",
+                "original_language": "en", "vote_count": 10, "vote_average": 6.5, "popularity": 1.0,
+                "first_air_date": "2026-03-01", "genre_ids": [18]}
+        pages = {("movie", coverage_sweep.MIN_YEAR, 1): ([movie], 1),       # the last movie page there is
+                 ("tv", self.TODAY.year, 1): ([show], 5)}
+        tmdb = _SweepTmdb(pages=pages, genres={18: "Drama"},
+                          payloads={"/movie/908/watch/providers": IN_CHILE, "/tv/909/watch/providers": IN_CHILE})
+        db = _SweepDb(cursor={"media_type": "movie", "year": coverage_sweep.MIN_YEAR, "page": 1})
+        fixed = _fixed_date(self.TODAY)
+        with mock.patch.object(coverage_sweep, "date", fixed), mock.patch.object(filters, "date", fixed):
+            # Both items ask: the door's first step decides neither.
+            self.assertEqual((door_verdict(movie), door_verdict(show)), (DOOR_ASK, DOOR_ASK))
+            out = _run_sweep(db, tmdb, pages=2)
+
+        # The walk crossed: the last movie page, then the first show page of the fixed year.
+        self.assertEqual(tmdb.discovered, [("movie", coverage_sweep.MIN_YEAR, 1), ("tv", 2026, 1)])
+        self.assertEqual(db.cursors_written, [("discover_cursor", {"media_type": "tv", "year": 2026, "page": 2})])
+        # Each providers request went to its own item's path, the movie's included.
+        self.assertEqual(tmdb.gets, [("/movie/908/watch/providers", None), ("/tv/909/watch/providers", None)])
+        # Positive control: both were admitted on Chile and went in, each as its own type.
+        self.assertEqual([(r["tmdb_id"], r["media_type"], r["title"]) for r in db.media],
+                         [(908, "movie", "Quiet Silent Film"), (909, "tv", "Quiet New Show")])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "door_asked", "errors"),
+                         ("2", "0", "2", "0"))
 
 
 # -- E8: the SUMMARY lines ---------------------------------------------------
