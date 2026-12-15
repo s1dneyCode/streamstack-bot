@@ -5,7 +5,8 @@ using TMDB's /movie|tv/{id}/watch/providers endpoint.
 Stores flatrate (subscription), rent, and buy providers, each filtered
 down to ALLOWED_PROVIDERS. Processes all titles (not just ones missing
 data) so dropped providers stay in sync. is_streamable_now is true
-only when flatrate providers exist.
+only when flatrate providers exist. Since B5.14 the names left out are
+counted, and the run's last line (DROPPED_PROVIDERS) names the most dropped.
 
 Run manually:
     python -m bot.backfill_streaming
@@ -16,7 +17,7 @@ import sys
 import time
 
 from .tmdb import TmdbClient
-from .supabase_client import SupabaseClient, ALLOWED_PROVIDERS
+from .supabase_client import SupabaseClient, ALLOWED_PROVIDERS, count_dropped_providers, dropped_providers_line
 
 
 def load_env() -> dict[str, str]:
@@ -83,6 +84,9 @@ def main() -> None:
     updated   = 0
     streamable_count = 0
     errors    = 0
+    # B5.14: the names left out for not being in ALLOWED_PROVIDERS, counted;
+    # the DROPPED_PROVIDERS line after the last one names the most dropped.
+    dropped_providers: dict[str, int] = {}
 
     for i, row in enumerate(all_media, start=1):
         media_id   = row["id"]
@@ -92,6 +96,7 @@ def main() -> None:
 
         try:
             providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type)
+            count_dropped_providers(providers, dropped_providers)
             providers = {
                 region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
                 for region, kinds in providers.items()
@@ -119,6 +124,7 @@ def main() -> None:
         f"\n[BACKFILL] Done. {updated}/{total} titles had provider data, "
         f"{streamable_count} flagged streamable now, {errors} errors."
     )
+    print(dropped_providers_line("BACKFILL", dropped_providers))
 
 
 if __name__ == "__main__":

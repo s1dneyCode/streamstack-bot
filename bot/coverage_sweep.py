@@ -43,7 +43,9 @@ for it. A write that fails is that title's line and a count; the insert
 stands. The SUMMARY
 counts door_rejected after new_inserted, then door_asked (the providers
 requests made, a failed one included); each of its three SUMMARY lines is
-followed by the ENTRANCE_PROVIDERS line (recorded, with_platforms, errors).
+followed by the ENTRANCE_PROVIDERS line (recorded, with_platforms, errors),
+then by the DROPPED_PROVIDERS line: the names those writes left out for not
+being in ALLOWED_PROVIDERS, the most dropped first (B5.14).
 
 Run via:
     python -m bot.coverage_sweep
@@ -55,7 +57,7 @@ import sys
 from datetime import date
 
 from .tmdb import TmdbClient
-from .supabase_client import SupabaseClient
+from .supabase_client import SupabaseClient, dropped_providers_line
 from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 from .sync_changes import write_entrance_providers
 
@@ -134,6 +136,7 @@ def main() -> None:
         print("[SWEEP] SUMMARY cursor=unknown checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
               "door_asked=0 errors=1 slices_remaining=unknown")
         print(_entrance_line(0, 0, 0))
+        print(dropped_providers_line("SWEEP", {}))
         return
 
     if isinstance(cursor, dict) and cursor.get("done"):
@@ -141,6 +144,7 @@ def main() -> None:
         print("[SWEEP] SUMMARY cursor=done checked=0 skipped_existing=0 new_inserted=0 door_rejected=0 "
               "door_asked=0 errors=0 slices_remaining=0")
         print(_entrance_line(0, 0, 0))
+        print(dropped_providers_line("SWEEP", {}))
         return
 
     required_keys = {"media_type", "year", "page"}
@@ -229,6 +233,9 @@ def main() -> None:
     entrance_recorded       = 0
     entrance_with_platforms = 0
     entrance_errors         = 0
+    # B5.14: the names those entrances leave out for not being in
+    # ALLOWED_PROVIDERS (record_providers counts them; the DROPPED_PROVIDERS line).
+    dropped_providers: dict[str, int] = {}
 
     for tmdb_id, item_media_type, item in new_candidates:
         try:
@@ -280,7 +287,7 @@ def main() -> None:
                 # stands.
                 if providers is not None:
                     try:
-                        if write_entrance_providers(db, row_id, providers):
+                        if write_entrance_providers(db, row_id, providers, dropped_providers):
                             entrance_with_platforms += 1
                         entrance_recorded += 1
                     except Exception as exc:
@@ -314,6 +321,7 @@ def main() -> None:
         f"slices_remaining={slices_remaining}"
     )
     print(_entrance_line(entrance_recorded, entrance_with_platforms, entrance_errors))
+    print(dropped_providers_line("SWEEP", dropped_providers))
 
 
 if __name__ == "__main__":

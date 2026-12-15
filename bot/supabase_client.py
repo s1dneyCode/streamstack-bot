@@ -144,6 +144,7 @@ Expected schema (create once in the Supabase dashboard / migrations):
         -- B5.1) — never a partial update.
 """
 
+import json
 import math
 import os
 import time
@@ -195,6 +196,45 @@ ALLOWED_PROVIDERS = frozenset({
     'Amazon Video', 'Apple TV Store',
     'HiDive', 'Hidive Amazon Channel',
 })
+
+
+# B5.14: how many names a run's DROPPED_PROVIDERS line shows, the most dropped first.
+DROPPED_PROVIDERS_SHOWN = 15
+
+
+def count_dropped_providers(providers: dict, dropped: dict) -> None:
+    """
+    Count in *dropped* ({name: count}) every provider name a writer leaves out
+    because ALLOWED_PROVIDERS does not carry it (B5.14). *providers* is
+    TmdbClient.get_watch_providers' shape, {region: {kind: [name, ...]}}, as
+    it stands BEFORE the writer's filter. A name counts once for each list it
+    is left out of (one title, one country of the eight, one kind), so a count
+    is the number of streaming_availability rows the name would have given had
+    the set carried it. A name the set carries, whole, is never counted. Every
+    writer calls it beside its own filter: the nightly's Steps 9 and 10,
+    sync_changes.record_providers (the refresh and both entrances) and
+    backfill_streaming; dropped_providers_line prints what it counted.
+    """
+    for kinds in providers.values():
+        for names in kinds.values():
+            for name in names:
+                if name not in ALLOWED_PROVIDERS:
+                    dropped[name] = dropped.get(name, 0) + 1
+
+
+def dropped_providers_line(prefix: str, dropped: dict) -> str:
+    """
+    A run's DROPPED_PROVIDERS line (B5.14), printed after its SUMMARY: `distinct=`
+    the number of names dropped, then the DROPPED_PROVIDERS_SHOWN most dropped,
+    most dropped first and ties by name, each as its name in JSON quotes with
+    ASCII escapes, '=' and its count, so the line stays one line whatever a name
+    holds. With nothing dropped it is `distinct=0 none`.
+    """
+    if not dropped:
+        return f"[{prefix}] DROPPED_PROVIDERS distinct=0 none"
+    ranked = sorted(dropped.items(), key=lambda item: (-item[1], item[0]))[:DROPPED_PROVIDERS_SHOWN]
+    shown = " ".join(f"{json.dumps(name)}={count}" for name, count in ranked)
+    return f"[{prefix}] DROPPED_PROVIDERS distinct={len(dropped)} {shown}"
 
 
 def compute_popularity_score(

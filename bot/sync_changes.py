@@ -24,7 +24,9 @@ Changed ids are batch-checked against the DB first, then split two ways:
     ALLOWED_PROVIDERS, the streaming_availability rows, is_streamable_now
     from the US flatrate list, then the stamp of the check). A write that
     fails is that title's line and a count on the ENTRANCE_PROVIDERS line,
-    printed after the SUMMARY; the insert stands. The door's first
+    printed after the SUMMARY; the insert stands. The names the entrances
+    and the refresh leave out are counted, and the DROPPED_PROVIDERS line
+    after that one names the most dropped (B5.14). The door's first
     step reads the detail alone; only an "ask" reads the appended
     providers, and a provider counts only when the app carries it: its
     name, whole, in ALLOWED_PROVIDERS (B5.13.1).
@@ -75,7 +77,8 @@ import requests
 
 from .tmdb import TmdbClient, has_translations, regional_append
 from .supabase_client import (SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS, regional_failure,
-                              translation_failure, write_regional_info, write_title_translations)
+                              translation_failure, write_regional_info, write_title_translations,
+                              count_dropped_providers, dropped_providers_line)
 from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 
 DEFAULT_WINDOW_HOURS = 24
@@ -95,7 +98,7 @@ def load_env() -> dict[str, str]:
     return config
 
 
-def record_providers(db: SupabaseClient, media_id, providers: dict) -> tuple[bool, bool]:
+def record_providers(db: SupabaseClient, media_id, providers: dict, dropped: dict) -> tuple[bool, bool]:
     """
     A title's providers, written as the refresh below writes them; since B5.14
     the two entrances (the new ids below, and coverage_sweep.py) write theirs
@@ -107,8 +110,11 @@ def record_providers(db: SupabaseClient, media_id, providers: dict) -> tuple[boo
     with them (sync_streaming_providers). Returns (has_providers,
     is_streamable): whether a name was kept, and whether one is under the US
     flatrate list, the rule is_streamable_now follows. The caller writes the
-    flag and stamps the check; nothing here does.
+    flag and stamps the check; nothing here does. Since B5.14 every name left
+    out is counted in *dropped* (count_dropped_providers), the run's
+    DROPPED_PROVIDERS line.
     """
+    count_dropped_providers(providers, dropped)
     providers = {
         region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
         for region, kinds in providers.items()
@@ -122,15 +128,16 @@ def record_providers(db: SupabaseClient, media_id, providers: dict) -> tuple[boo
     return has_providers, is_streamable
 
 
-def write_entrance_providers(db: SupabaseClient, media_id, providers: dict) -> bool:
+def write_entrance_providers(db: SupabaseClient, media_id, providers: dict, dropped: dict) -> bool:
     """
     An entrance's provider write (B5.14), for a title it has just inserted:
     record_providers, then is_streamable_now when a name was kept, then the
     stamp of the check (streaming_last_checked), in the refresh's order and
     with the refresh's rules. Returns whether a name was kept. A failure
     raises before the stamp; the caller counts it, and the insert stands.
+    *dropped* is record_providers' count of the names left out.
     """
-    has_providers, is_streamable = record_providers(db, media_id, providers)
+    has_providers, is_streamable = record_providers(db, media_id, providers, dropped)
     if has_providers:
         db.client.table("media").update({"is_streamable_now": is_streamable}).eq("id", media_id).execute()
     db.update_streaming_last_checked(media_id)
@@ -257,6 +264,10 @@ def main() -> None:
     entrance_recorded       = 0
     entrance_with_platforms = 0
     entrance_errors         = 0
+    # B5.14: the names the entrances and the refresh below leave out for not
+    # being in ALLOWED_PROVIDERS (record_providers counts them; the
+    # DROPPED_PROVIDERS line after the SUMMARY names the most dropped).
+    dropped_providers: dict[str, int] = {}
 
     for tmdb_id, media_type in new_candidates:
         try:
@@ -328,7 +339,7 @@ def main() -> None:
                     if providers is None:
                         providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type,
                                                              data=detail.get("watch/providers") or {})
-                    if write_entrance_providers(db, row_id, providers):
+                    if write_entrance_providers(db, row_id, providers, dropped_providers):
                         entrance_with_platforms += 1
                     entrance_recorded += 1
                 except Exception as exc:
@@ -399,7 +410,7 @@ def main() -> None:
             providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type, data=raw_providers)
             # The names kept, the rows and the flag's rule: record_providers,
             # the one write the entrances share since B5.14.
-            has_providers, is_streamable = record_providers(db, media_id, providers)
+            has_providers, is_streamable = record_providers(db, media_id, providers, dropped_providers)
 
             popularity   = detail.get("popularity")
             tmdb_score   = round((detail.get("vote_average") or 0) * 10)
@@ -530,6 +541,7 @@ def main() -> None:
     # and those whose write failed.
     print(f"[CHANGES] ENTRANCE_PROVIDERS recorded={entrance_recorded} with_platforms={entrance_with_platforms} "
           f"errors={entrance_errors}")
+    print(dropped_providers_line("CHANGES", dropped_providers))
 
 
 if __name__ == "__main__":

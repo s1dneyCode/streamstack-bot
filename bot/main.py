@@ -27,7 +27,7 @@ from .tmdb import TmdbClient, has_translations, regional_append
 from .omdb import OmdbClient
 from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS,
                               regional_failure, translation_failure, write_regional_info,
-                              write_title_translations)
+                              write_title_translations, count_dropped_providers, dropped_providers_line)
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
@@ -287,6 +287,10 @@ def main() -> None:
     # answered without the appended key. (write_title_translations also adds
     # one count per locale to this dict; the SUMMARY does not print them.)
     translation = {"translation_rows": 0, "translation_errors": 0, "translation_payload_missing": 0}
+    # B5.14: every provider name Steps 9 and 10 leave out for not being in
+    # ALLOWED_PROVIDERS, counted (count_dropped_providers); the DROPPED_PROVIDERS
+    # line after the SUMMARY names the most dropped.
+    dropped_providers: dict[str, int] = {}
 
     for index, item in enumerate(new_items, start=1):
         title      = item["title"]
@@ -382,6 +386,7 @@ def main() -> None:
 
         # --- Watch providers (from the appended detail payload above) ----
         watch_providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type, data=watch_providers_data)
+        count_dropped_providers(watch_providers, dropped_providers)
         watch_providers = {
             region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
             for region, kinds in watch_providers.items()
@@ -498,6 +503,7 @@ def main() -> None:
         try:
             raw_providers = detail.get("watch/providers") or {}
             providers = tmdb.get_watch_providers(tmdb_id=tmdb_id, media_type=media_type, data=raw_providers)
+            count_dropped_providers(providers, dropped_providers)
             providers = {
                 region: {kind: [p for p in names if p in ALLOWED_PROVIDERS] for kind, names in kinds.items()}
                 for region, kinds in providers.items()
@@ -985,6 +991,8 @@ def main() -> None:
         f"translation_rows={translation['translation_rows']} translation_errors={translation['translation_errors']} "
         f"translation_payload_missing={translation['translation_payload_missing']}"
     )
+    # B5.14: on a line of its own, so that the SUMMARY keeps its keys.
+    print(dropped_providers_line("BOT", dropped_providers))
 
 
 # The end-of-run refresh, of the nightly bot and, since B5.13, of the
