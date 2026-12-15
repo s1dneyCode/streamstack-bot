@@ -58,6 +58,10 @@ KNOWN = {"title": "Known Film", "overview": "An overview.", "poster_path": "/k.j
 QUIET = {"title": "Quiet Film", "overview": "Quiet.", "poster_path": "/q.jpg", "original_language": "en",
          "vote_count": 10, "vote_average": 6.0, "popularity": 1.0, "release_date": "2010-05-01",
          "status": "Released", "imdb_id": "tt0000902", "genres": []}
+# A show that has to ask, as TMDb's /tv detail sends it (its title under `name`, its date under first_air_date).
+QUIET_SHOW = {"name": "Quiet Show", "overview": "Quiet.", "poster_path": "/qs.jpg", "original_language": "en",
+              "vote_count": 10, "vote_average": 6.0, "popularity": 1.0, "first_air_date": "2010-05-01",
+              "status": "Returning Series", "genres": []}
 IN_CHILE = _providers(CL=[("flatrate", "Netflix")])
 IN_FRANCE = _providers(FR=[("flatrate", "Netflix")])
 
@@ -103,6 +107,27 @@ class SyncChangesDoorTest(unittest.TestCase):
             with self.subTest(name):
                 db, tmdb, out = _sync({"/movie/900": payload}, movies=[900])
                 self.assertEqual(tmdb.gets, [("/movie/900", "watch/providers")])
+
+    def test_e1_a_new_show_costs_one_request_on_its_own_path(self):
+        db, tmdb, out = _sync({"/tv/900": dict(QUIET_SHOW, **{"watch/providers": IN_CHILE})}, tv=[900])
+        self.assertEqual(tmdb.gets, [("/tv/900", "watch/providers")])      # never the movie path
+        # Positive control: the show asked, was admitted on Chile and went in as a show.
+        self.assertEqual([(r["tmdb_id"], r["media_type"], r["title"]) for r in db.media], [(900, "tv", "Quiet Show")])
+        self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("1", "0", "0"))
+
+    def test_e2_a_null_watch_providers_is_an_error_and_an_empty_answer_a_rejection(self):
+        # The key with a null: not an answer, so the title's error, and no second fetch.
+        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": None})}, movies=[900])
+        self.assertEqual(db.media, [])
+        self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("0", "0", "1"))
+        self.assertEqual(tmdb.gets, [("/movie/900", "watch/providers")])
+        self.assertIn("[CHANGES]   movie/900: the detail answered without watch/providers; "
+                      "counted in errors, not as a rejection.", out)
+        # Control: TMDb's own answer for nowhere to watch is an answer, so a rejection, still one request.
+        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": {"results": {}}})}, movies=[900])
+        self.assertEqual(db.media, [])
+        self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("0", "1", "0"))
+        self.assertEqual(tmdb.gets, [("/movie/900", "watch/providers")])
 
     def test_e2_a_title_that_must_ask_is_admitted_on_a_provider_in_the_eight_only(self):
         # Inserted: a subscription in Chile.
@@ -239,6 +264,20 @@ class CoverageSweepDoorTest(unittest.TestCase):
         db, tmdb, out = _sweep([ADMITTED, REJECTED])
         self.assertEqual(tmdb.gets, [])
         self.assertEqual(_counts(out, "SWEEP", "door_asked"), ("0",))
+
+    def test_e4_a_show_that_asks_costs_one_request_on_its_own_path(self):
+        show = {"id": 907, "name": "Quiet Show", "overview": "About Quiet Show.", "poster_path": "/907.jpg",
+                "original_language": "en", "vote_count": 10, "vote_average": 6.5, "popularity": 1.0,
+                "first_air_date": "2017-03-01", "genre_ids": [18]}
+        tmdb = _SweepTmdb(pages={("tv", 2017, 55): ([show], 56)}, genres={18: "Drama"},
+                          payloads={"/tv/907/watch/providers": IN_CHILE})
+        db = _SweepDb(cursor={"media_type": "tv", "year": 2017, "page": 55})
+        out = _run_sweep(db, tmdb)
+        self.assertEqual(tmdb.gets, [("/tv/907/watch/providers", None)])    # never the movie path
+        # Positive control: the show asked, was admitted on Chile and went in as a show.
+        self.assertEqual([(r["tmdb_id"], r["media_type"], r["title"]) for r in db.media], [(907, "tv", "Quiet Show")])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "door_asked", "errors"),
+                         ("1", "0", "1", "0"))
 
     def test_e5_a_failed_providers_fetch_is_an_error_never_a_rejection(self):
         db, tmdb, out = _sweep([ASKING], fail={"/movie/903/watch/providers"})
