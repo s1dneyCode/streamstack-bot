@@ -57,6 +57,17 @@ Steps per title (in order):
                        is_in_theatres since B3.1 — daily_verify.py owns it (this line used
                        to say "update is_in_theatres / is_streamable_now")
 
+After the titles comes the SUMMARY. Its remaining_null is read by
+count_remaining(): the run's last request to PostgREST, retried since
+B5.13.1 on the queue's transient failures and with its waits (one helper,
+_retry_transient, shared with fetch_queue; a count that still fails after
+the third attempt ends the run red, with no SUMMARY and no refresh, as
+before). Then, since B5.13, the nightly's own refresh_materialized_caches
+(bot/main.py) runs once, also when the queue was empty, so the covers this
+run gave reach the app's views without waiting for pg_cron's next tick. Its
+lines keep their [BOT] prefix, its failure never fails the run, and it reads
+DATABASE_URL, which both enrichment steps of nightly_enrichment.yml carry.
+
 Run via:
     python -m bot.enrich_new_titles
     python -m bot.enrich_new_titles --limit=1000

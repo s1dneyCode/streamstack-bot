@@ -1399,14 +1399,15 @@ class TmdbClient:
         sort_by=popularity.desc, vote_count.gte=3, include_adult=false, and
         the year expressed as a full-year date range (primary_release_date
         for movies, first_air_date for TV). Deliberately no language
-        param — the caller applies passes_sync_quality_filter() in Python
-        as the final gate instead.
+        param — the caller applies the catalogue's
+        door (bot/filters.py, B5.13) in Python as the final gate instead.
 
         Returns (raw_results, total_pages) — raw TMDB result dicts, not the
         normalized shape the other get_discover_* helpers return, since the
         caller needs the discover item's own fields (poster_path,
-        vote_count, popularity, genre_ids, ...) to run the quality filter
-        and build a bare row without a second per-item detail fetch.
+        vote_count, popularity, genre_ids, ...) to run the door's first
+        step and build a bare row without a second per-item detail fetch
+        (only an item the door asks about costs one providers request).
         total_pages is capped at TMDB's hard 500-page limit for this
         endpoint.
         """

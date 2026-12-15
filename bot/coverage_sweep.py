@@ -16,17 +16,25 @@ hit MIN_YEAR. Once TV also hits MIN_YEAR, the cursor is set to {"done":
 true} and every subsequent run is a fast no-op.
 
 Per page: /discover/{movie|tv} sorted by popularity.desc, vote_count.gte=3,
-include_adult=false, no language param — passes_sync_quality_filter() is
-the real gate, applied in Python directly on each discover list item
-(which carries the same fields a detail payload does: poster_path,
-original_language, vote_count, popularity, release_date). This avoids a
-per-candidate detail fetch entirely; a discover page is a self-contained
-result, not just a pointer to fetch again like /changes' bare ids are.
+include_adult=false, no language param — the catalogue's door
+(bot/filters.py, B5.13) is the real gate. Its first step reads each
+discover list item directly, at no cost (the item carries the same fields
+a detail payload does: poster_path, original_language, adult, vote_count,
+popularity, release_date or first_air_date). Only an "ask" costs a
+request, exactly one, /{media_type}/{id}/watch/providers through
+tmdb._get, on the item's own type (a run can cross from movies into TV),
+so a failed fetch is the candidate's error, never a rejection; and a
+provider counts only when the app carries it: its name, whole, in
+ALLOWED_PROVIDERS (B5.13.1). There is still no per-candidate detail
+fetch: a discover page is a self-contained result, not just a pointer to
+fetch again like /changes' bare ids are.
 
 Every changed id (well, every discover item) is batch-checked against the
 DB first — ids already present are skipped outright, only genuinely new
-ones are filtered and bare-inserted (enriched_at NULL; enrich_new_titles.py
-fills in the rest).
+ones go through the door, and the ones it admits are bare-inserted
+(enriched_at NULL; enrich_new_titles.py fills in the rest). The SUMMARY
+counts door_rejected after new_inserted, then door_asked (the providers
+requests made, a failed one included).
 
 Run via:
     python -m bot.coverage_sweep

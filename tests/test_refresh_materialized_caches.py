@@ -147,7 +147,7 @@ class RefreshMaterializedCachesTest(unittest.TestCase):
             "[BOT] Title order refreshed in Ns.\n",
         )
 
-    def test_failing_first_step_still_runs_the_second(self):
+    def test_failing_first_step_still_runs_the_other_three(self):
         fake = _FakePsycopg(fail_on={EXPLORE})
 
         out = _run(fake, FAKE_DSN)  # must not raise: a failure never fails the run
@@ -193,7 +193,7 @@ class RefreshMaterializedCachesTest(unittest.TestCase):
             "Previous data kept.\n",
         )
 
-    def test_missing_database_url_skips_both_with_the_existing_message(self):
+    def test_missing_database_url_skips_all_four_with_the_existing_message(self):
         # Unset, or empty — the latter is what GitHub Actions passes when the
         # secret does not exist.
         for dsn in (None, ""):
@@ -210,7 +210,7 @@ class RefreshMaterializedCachesTest(unittest.TestCase):
                     "refresh skipped.\n",
                 )
 
-    def test_connect_failure_skips_both_without_raising(self):
+    def test_connect_failure_skips_all_four_without_raising(self):
         fake = _FakePsycopg(connect_error=OperationalError("simulated connect failure"))
 
         out = _run(fake, FAKE_DSN)

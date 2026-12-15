@@ -987,7 +987,9 @@ def main() -> None:
     )
 
 
-# The end-of-run refresh: one step per DB function, run in this order.
+# The end-of-run refresh, of the nightly bot and, since B5.13, of the
+# enrichment (bot/enrich_new_titles.py): one step per DB function, run in
+# this order.
 #
 # FUNCTIONS, NOT VIEWS. Which materialized views get rebuilt, and in what
 # order, is owned by these SQL functions — the same ones pg_cron runs every
@@ -1006,25 +1008,32 @@ _REFRESH_STEPS = (
 def refresh_materialized_caches() -> None:
     """Rebuild the app's read-path materialized views from this run's rows.
 
-    THE ORDER LIVES IN THE DATABASE, NOT HERE. Two SQL functions own it:
+    THE ORDER LIVES IN THE DATABASE, NOT HERE. Four SQL functions own it,
+    in _REFRESH_STEPS' order, which is pg_cron's:
       - public.refresh_media_explore_universe(): media_explore_universe, then
         media_popular_cache, which is built from it — refreshing the cache on
         its own would re-rank a stale universe.
       - public.refresh_home_rail_universes(): media_new_at_home_universe, then
         media_coming_soon_universe.
-    pg_cron runs both every 6 h. The bot runs them too, straight after the
-    ingest, so the app sees tonight's rows now instead of at the next tick.
+      - public.refresh_media_platform_universe() (B5.13): what Explore reads
+        with a platform chosen.
+      - public.refresh_media_title_order() (B5.13): what Explore reads A to Z.
+    pg_cron runs all four every 6 h, at :17, :29, :41 and :53. Two callers
+    run them too, so the app sees a run's rows now instead of at the next
+    tick: the nightly bot, straight after its ingest, and since B5.13 the
+    enrichment (bot/enrich_new_titles.py), after its SUMMARY, so the
+    covers it gave reach the views.
     To add or reorder a view, change those functions: this list only names
     them, so the bot and pg_cron always rebuild the same views in the same
     order.
 
     CONCURRENTLY RUNS FINE INSIDE THEM. Unlike CREATE INDEX CONCURRENTLY,
     REFRESH MATERIALIZED VIEW CONCURRENTLY is allowed inside a transaction
-    block, so a PL/pgSQL body can issue it — both functions do, and their
-    pg_cron runs succeed. Readers are not blocked while a view rebuilds.
+    block, so a PL/pgSQL body can issue it — the functions that use it do so,
+    and their pg_cron runs succeed. Readers are not blocked while a view rebuilds.
 
-    WHY A DIRECT CONNECTION AND NOT db.client.rpc(). Both functions are owned
-    by, and executable as, postgres — the role DATABASE_URL connects as. The
+    WHY A DIRECT CONNECTION AND NOT db.client.rpc(). The functions are
+    executable as postgres — the role DATABASE_URL connects as. The
     PostgREST roles behind SUPABASE_KEY are not the path: EXECUTE on
     refresh_home_rail_universes is not granted to service_role, and PostgREST
     sessions carry an 8 s statement_timeout that a full refresh can exceed.
@@ -1053,12 +1062,12 @@ def refresh_materialized_caches() -> None:
 
     try:
         # autocommit=True is load-bearing, not tidiness: each function call
-        # commits on its own. Otherwise psycopg wraps both steps in one
-        # implicit transaction — a failed first step would abort it and take
-        # the second down with it, which is exactly what the per-step
+        # commits on its own. Otherwise psycopg wraps every step in one
+        # implicit transaction — a failed step would abort it and take
+        # every later one down with it, which is exactly what the per-step
         # isolation below exists to prevent.
         #
-        # ONE CONNECTION, BOTH STEPS. Opening a second would only add a
+        # ONE CONNECTION, EVERY STEP. Opening another would only add a
         # handshake; the steps are sequential either way.
         with psycopg.connect(dsn, autocommit=True) as conn:
             for label, statement in _REFRESH_STEPS:
@@ -1070,10 +1079,10 @@ def refresh_materialized_caches() -> None:
                     elapsed = time.monotonic() - started
                     print(f"[BOT] {label} refreshed in {elapsed:.1f}s.")
                 except Exception as exc:
-                    # PER STEP, NOT PER RUN. One stale rail must not cost the
-                    # other its refresh — they are independent, and the
+                    # PER STEP, NOT PER RUN. One stale view must not cost the
+                    # others their refresh — they are independent, and the
                     # failure modes that hit one (a lock, a bad definition) do
-                    # not imply the other.
+                    # not imply the others.
                     #
                     # str(exc) is safe here, unlike on connect below: the DSN
                     # was parsed and the connection is up, so the message is
@@ -1086,8 +1095,8 @@ def refresh_materialized_caches() -> None:
                         f"{elapsed:.1f}s — {exc}. Previous data kept."
                     )
     except Exception as exc:
-        # Connecting failed, so neither step ran (or, rarely, closing the
-        # connection failed after both did).
+        # Connecting failed, so no step ran (or, rarely, closing the
+        # connection failed after every step had).
         #
         # THE CLASS NAME ONLY, NEVER str(exc). On a malformed DSN psycopg
         # quotes the offending part of it back — password included — and this

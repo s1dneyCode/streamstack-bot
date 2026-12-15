@@ -10,11 +10,19 @@ missed and more than TMDB's 14-day max has elapsed, the window is capped at
 
 Changed ids are batch-checked against the DB first, then split two ways:
 
-  Ids NOT already in our DB — candidates for a bare-row insert:
+  Ids NOT already in our DB — candidates for a bare-row insert, each asked
+  with ONE detail call that carries append_to_response=watch/providers
+  (B5.13), so the door below costs no request of its own:
   - 404 → never existed in our DB and already gone from TMDB. Nothing to do.
-  - Passes the shared quality filter → bare-row insert (enriched_at NULL;
-    enrich_new_titles.py fills in the rest).
-  - Otherwise → skipped (doesn't clear the bar for a bare insert).
+  - Admitted by the catalogue's door (bot/filters.py) → bare-row insert
+    (enriched_at NULL; enrich_new_titles.py fills in the rest). The door's
+    first step reads the detail alone; only an "ask" reads the appended
+    providers, and a provider counts only when the app carries it: its
+    name, whole, in ALLOWED_PROVIDERS (B5.13.1).
+  - Refused by the door → not inserted, counted in door_rejected.
+  - A detail that answered without watch/providers, for a title that must
+    ask → not inserted, counted in errors (never a rejection), and not
+    fetched again.
 
   Ids we ALREADY have — refreshed in place from one appended detail call
   (append_to_response=watch/providers, plus since B5.11 release_dates for a
