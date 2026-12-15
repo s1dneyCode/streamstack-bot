@@ -16,6 +16,11 @@ door_rejected in both, door_asked after it in the sweep's three. The refresh of
 existing titles in sync_changes, the bare row, and the sweep's cursor are as at
 HEAD (55d5d47), written out literally below.
 
+Since B5.13.1 the door counts a provider only when the app carries it (its
+name, whole, in supabase_client.ALLOWED_PROVIDERS). The entrances do not change:
+they ask the door. Each has one case for it (E2): an asking title whose only
+name in Chile is one the app does not carry is a rejection, not an error.
+
 Fakes only: tests/test_regional_sites.py's (a TMDb client that answers canned
 payloads by path and records every _get as (path, append_to_response), the
 REAL get_watch_providers over them; a database that records every write),
@@ -35,6 +40,7 @@ import unittest
 from unittest import mock
 
 from bot import coverage_sweep, sync_changes
+from bot.supabase_client import ALLOWED_PROVIDERS
 from tests.test_regional_sites import CATALOG, FAKE_ENV, OLD_MOVIE, _Db, _run_changes, _Tmdb
 
 BOT_DIR = pathlib.Path(__file__).resolve().parent.parent / "bot"
@@ -64,6 +70,10 @@ QUIET_SHOW = {"name": "Quiet Show", "overview": "Quiet.", "poster_path": "/qs.jp
               "status": "Returning Series", "genres": []}
 IN_CHILE = _providers(CL=[("flatrate", "Netflix")])
 IN_FRANCE = _providers(FR=[("flatrate", "Netflix")])
+# B5.13.1: a name counts only when the app carries it (supabase_client.ALLOWED_PROVIDERS). A store in
+# Chile the app does not carry, and nothing else anywhere.
+NOT_CARRIED = "Claro video"
+ELSEWHERE_IN_CHILE = _providers(CL=[("flatrate", NOT_CARRIED)])
 
 # What HEAD (55d5d47) hands upsert_media for KNOWN as new id 900, field for field.
 KNOWN_ROW = {"tmdb_id": 900, "title": "Known Film", "overview": "An overview.", "poster_path": "/k.jpg",
@@ -145,6 +155,17 @@ class SyncChangesDoorTest(unittest.TestCase):
         self.assertEqual(len(tmdb.gets), 1)
         # Control: a title admitted on the item alone needs no key at all.
         db, tmdb, out = _sync({"/movie/900": KNOWN}, movies=[900])
+        self.assertEqual([r["tmdb_id"] for r in db.media], [900])
+        self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("1", "0", "0"))
+
+    def test_e2_a_title_that_must_ask_is_not_admitted_on_a_name_the_app_does_not_carry(self):
+        self.assertNotIn(NOT_CARRIED, ALLOWED_PROVIDERS)
+        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": ELSEWHERE_IN_CHILE})}, movies=[900])
+        self.assertEqual(db.media, [])
+        self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("0", "1", "0"))
+        self.assertEqual(tmdb.gets, [("/movie/900", "watch/providers")])  # still one request
+        # Control: the same title with a name the app carries, in the same country, goes in.
+        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": IN_CHILE})}, movies=[900])
         self.assertEqual([r["tmdb_id"] for r in db.media], [900])
         self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("1", "0", "0"))
 
@@ -290,6 +311,19 @@ class CoverageSweepDoorTest(unittest.TestCase):
         self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "errors"), ("0", "1", "0"))
         db, tmdb, out = _sweep([ASKING], providers={903: IN_CHILE})
         self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "errors"), ("1", "0", "0"))
+
+    def test_e2_an_asking_item_is_not_admitted_on_a_name_the_app_does_not_carry(self):
+        self.assertNotIn(NOT_CARRIED, ALLOWED_PROVIDERS)
+        db, tmdb, out = _sweep([ASKING], providers={903: ELSEWHERE_IN_CHILE})
+        self.assertEqual(db.media, [])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "door_asked", "errors"),
+                         ("0", "1", "1", "0"))
+        self.assertEqual(tmdb.gets, [("/movie/903/watch/providers", None)])  # one request, as any ask
+        # Control: the same item with a name the app carries, in the same country, goes in.
+        db, tmdb, out = _sweep([ASKING], providers={903: IN_CHILE})
+        self.assertEqual([r["tmdb_id"] for r in db.media], [903])
+        self.assertEqual(_counts(out, "SWEEP", "new_inserted", "door_rejected", "door_asked", "errors"),
+                         ("1", "0", "1", "0"))
 
     def test_e6_the_cursor_written_at_the_end_is_the_one_head_writes(self):
         pages = {("movie", 2017, 55): ([ADMITTED, REJECTED, ASKING, ASKING_NOWHERE], 56),

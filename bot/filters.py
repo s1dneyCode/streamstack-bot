@@ -8,6 +8,7 @@ import re
 from datetime import date, timedelta
 
 from .tmdb import CURATED_REGIONS
+from .supabase_client import ALLOWED_PROVIDERS
 
 # Single source of truth for which original languages the catalog accepts.
 # Previously duplicated as bulk_import.py's function-local _ALLOWED_LANGUAGES
@@ -79,14 +80,24 @@ def passes_sync_quality_filter(item: dict) -> bool:
 #     release date from DOOR_RECENT_DAYS ago to today, both ends included, with
 #     popularity DOOR_RECENT_MIN_POPULARITY or more.
 #   Otherwise ASK THE PROVIDERS: admit when there is at least one name under
-#     flatrate, rent or buy in at least one of tmdb.CURATED_REGIONS; reject
-#     when there is none.
+#     flatrate, rent or buy in at least one of tmdb.CURATED_REGIONS that the
+#     app carries; reject when there is none.
+#
+# A NAME COUNTS ONLY WHEN THE APP CARRIES IT (B5.13.1): the name, whole, is in
+# supabase_client.ALLOWED_PROVIDERS, the one set the writers keep a provider
+# by (main.py's Steps 9 and 10, backfill_streaming.py, sync_changes.py's
+# refresh). The server counts a title as watchable from the rows those writers
+# keep, so a title whose only providers are outside that set has nowhere the
+# app can send anyone, and would enter the catalogue only to stay hidden.
+# The set is imported, never copied.
 #
 # Two steps, so a caller pays for the providers only when the answer needs
 # them: door_verdict() reads the item alone, and only its "ask" needs
 # door_admits_on_providers(). The table that pins it is
-# tests/catalogue_door_cases_20261214.json. Pure: no I/O, and the clock only
-# as the default of `today`, read at call time.
+# tests/catalogue_door_cases_20261215.json (the first one,
+# tests/catalogue_door_cases_20261214.json, stays and is read by nothing).
+# Pure: no I/O, and the clock only as the default of `today`, read at call
+# time.
 DOOR_MIN_VOTE_COUNT         = 50
 DOOR_AWAITED_MIN_POPULARITY = 2.0
 DOOR_RECENT_DAYS            = 120
@@ -161,11 +172,13 @@ def door_admits_on_providers(providers: dict) -> bool:
     """The door's second step, for a DOOR_ASK: True when *providers* (the shape
     TmdbClient.get_watch_providers returns, {region: {kind: [name, ...]}}; a
     region or a kind not written counts as an empty list) has at least one
-    name under flatrate, rent or buy in at least one of CURATED_REGIONS."""
+    name under flatrate, rent or buy in at least one of CURATED_REGIONS that
+    the app carries: the name, whole, in ALLOWED_PROVIDERS, compared as the
+    writers compare it."""
     for region in CURATED_REGIONS:
         kinds = providers.get(region) or {}
         for kind in DOOR_PROVIDER_KINDS:
-            if any(kinds.get(kind) or ()):
+            if any(name in ALLOWED_PROVIDERS for name in kinds.get(kind) or ()):
                 return True
     return False
 

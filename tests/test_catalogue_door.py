@@ -1,23 +1,32 @@
 """
-Unit tests for the catalogue's door (RUN B5.13 - 0a): ONE pure door in
-bot/filters.py that a new title must pass to enter the catalogue, pinned by a
-table of cases written by Claude on 14/12:
+Unit tests for the catalogue's door (RUN B5.13 - 0a; B5.13.1 - 0a): ONE pure
+door in bot/filters.py that a new title must pass to enter the catalogue,
+pinned by a table of cases written by Claude on 15/12:
 
-    tests/catalogue_door_cases_20261214.json   (34 rows; copied byte for byte)
+    tests/catalogue_door_cases_20261215.json   (39 rows; copied byte for byte)
+
+It replaces tests/catalogue_door_cases_20261214.json (34 rows), which stays in
+tests/ untouched and is read by nothing: rows K4, K5 and A5 now name a store the
+app carries, rows P1 to P5 are new, and the rule block gains
+`providers_counted`, the name of the one set the door counts a provider by.
 
 The door answers in two steps, so a caller pays for the providers only when the
 answer needs them:
   door_verdict(item, today)            -> "reject" | "admit" | "ask", from the item alone;
-  door_admits_on_providers(providers)  -> the answer of an "ask", with the providers in hand;
+  door_admits_on_providers(providers)  -> the answer of an "ask", with the providers in hand:
+                                          a name counts only when the app carries it, that
+                                          is, when it is, whole, in supabase_client's
+                                          ALLOWED_PROVIDERS, the set the writers keep;
   passes_catalogue_door(item, providers, today) -> both steps, reading the
                                           providers only for an "ask".
 
 How a row is read (the table's own header): `release_in_days` counts from the
 test's own `today` (a movie's date under `release_date`, a show's under
 `first_air_date`); `providers` is sparse, in the shape
-TmdbClient.get_watch_providers returns; `from_the_item_alone` is the first
-step's answer and `expect` the door's. A show's title goes under `name`, as
-TMDb sends it.
+TmdbClient.get_watch_providers returns, and reaches the door as the row writes
+it, completed with the eight countries (row P5 writes one outside them);
+`from_the_item_alone` is the first step's answer and `expect` the door's. A
+show's title goes under `name`, as TMDb sends it.
 
 NO TEST READS THE CLOCK: `today` is a fixed date in every call, and every test
 runs with bot.filters' `date` swapped for one whose today() raises; the two
@@ -35,13 +44,13 @@ import unittest
 from datetime import date, timedelta
 from unittest import mock
 
-from bot import filters
+from bot import filters, supabase_client
 from bot.filters import (DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, door_admits_on_providers, door_verdict,
                          passes_catalogue_door, passes_sync_quality_filter)
 from bot.tmdb import CURATED_REGIONS
 
-TABLE = pathlib.Path(__file__).resolve().parent / "catalogue_door_cases_20261214.json"
-TABLE_SHA256 = "7dad596b795370c33631ca66668849bb08c8845e7508e779149378d5a6e03936"
+TABLE = pathlib.Path(__file__).resolve().parent / "catalogue_door_cases_20261215.json"
+TABLE_SHA256 = "53116f63b37c60ff51807bc26decd9f9d9a498fd2f8c550fb60547c997a2fbf4"
 TODAY = date(2026, 12, 14)
 
 DOC = json.loads(TABLE.read_text(encoding="utf-8"))
@@ -62,10 +71,17 @@ def _item(case: dict, today: date = TODAY) -> dict:
 
 
 def _providers(case: dict) -> dict:
-    """The row's providers in the FULL shape get_watch_providers returns: every region, every kind."""
+    """The row's providers as the row writes them, completed to the FULL shape get_watch_providers
+    returns: every kind of every one of the eight countries, and a country the row writes outside the
+    eight (P5) kept with what the row puts under it."""
     sparse = case["providers"]
-    return {region: {kind: list((sparse.get(region) or {}).get(kind, [])) for kind in RULE["kinds"]}
-            for region in RULE["regions"]}
+    regions = list(RULE["regions"]) + [region for region in sparse if region not in RULE["regions"]]
+    full = {}
+    for region in regions:
+        written = sparse.get(region) or {}
+        full[region] = {kind: list(written.get(kind, [])) for kind in RULE["kinds"]}
+        full[region].update({kind: list(names) for kind, names in written.items()})
+    return full
 
 
 class _NoClock(date):
@@ -152,9 +168,21 @@ class TableTest(_DoorTestCase):
         raw = TABLE.read_bytes()
         self.assertEqual(hashlib.sha256(raw.replace(b"\r", b"")).hexdigest(), TABLE_SHA256)
         # Positive control: the rows the brief counts.
-        self.assertEqual(len(CASES), 34)
-        self.assertEqual(sum(case["from_the_item_alone"] == DOOR_ASK for case in CASES), 20)
-        self.assertEqual(len(BY_ID), 34)                                   # the ids are unique
+        self.assertEqual(len(CASES), 39)
+        self.assertEqual(sum(case["from_the_item_alone"] == DOOR_ASK for case in CASES), 25)
+        self.assertEqual(len(BY_ID), 39)                                   # the ids are unique
+
+    def test_d0_the_set_the_door_counts_by_is_the_writers_one_object(self):
+        name = RULE["providers_counted"]
+        self.assertEqual(name, "ALLOWED_PROVIDERS")
+        # The door's second step reads that name...
+        tree = ast.parse(inspect.getsource(door_admits_on_providers))
+        self.assertIn(name, {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)})
+        # ...and the object behind it is supabase_client's own, not an equal copy.
+        self.assertIs(door_admits_on_providers.__globals__.get(name), supabase_client.ALLOWED_PROVIDERS)
+        # Positive control: the writers' set is there, and it is not empty.
+        self.assertIsInstance(supabase_client.ALLOWED_PROVIDERS, frozenset)
+        self.assertGreater(len(supabase_client.ALLOWED_PROVIDERS), 0)
 
     def test_d0_the_tables_rule_is_the_codes(self):
         self.assertEqual(RULE["known_votes"], filters.DOOR_MIN_VOTE_COUNT)
@@ -182,6 +210,16 @@ class DoorTest(_DoorTestCase):
         # Positive control: both answers occur.
         self.assertEqual({case["expect"] for case in CASES}, {DOOR_ADMIT, DOOR_REJECT})
 
+    def test_d1_p5_reaches_the_door_with_its_own_country(self):
+        p5 = BY_ID["P5"]
+        providers = _providers(p5)
+        # The row's country outside the eight reaches the door as the row writes it...
+        self.assertEqual(providers["GB"]["flatrate"], ["Netflix"])
+        self.assertNotIn("GB", CURATED_REGIONS)
+        self.assertFalse(passes_catalogue_door(_item(p5), providers, today=TODAY))
+        # ...and the country is what refuses it: the same providers under one of the eight admit it.
+        self.assertTrue(passes_catalogue_door(_item(p5), {"CL": providers["GB"]}, today=TODAY))
+
     def test_d2_every_row_gives_its_first_step_answer_from_the_item_alone(self):
         for case in CASES:
             with self.subTest(case["id"]):
@@ -206,7 +244,7 @@ class DoorTest(_DoorTestCase):
                     self.assertEqual(passes_catalogue_door(_item(case), recording, today=TODAY), want)
                     self.assertGreater(recording.reads, 0)
                     asked += 1
-        self.assertEqual((asked, untouched), (20, 14))
+        self.assertEqual((asked, untouched), (25, 14))
 
     def test_d3_the_second_step_reads_the_eight_countries_and_the_three_kinds_only(self):
         one = {"flatrate": ["Netflix"], "rent": [], "buy": []}
@@ -215,13 +253,34 @@ class DoorTest(_DoorTestCase):
                 self.assertTrue(door_admits_on_providers({region: one}))
         for kind in ("flatrate", "rent", "buy"):
             with self.subTest(kind=kind):
-                self.assertTrue(door_admits_on_providers({"MX": {kind: ["Some Service"]}}))
+                self.assertTrue(door_admits_on_providers({"MX": {kind: ["Amazon Video"]}}))
         # Negatives, each beside the positives above: another country, another kind, nothing.
         self.assertFalse(door_admits_on_providers({"FR": one, "DE": one}))
-        self.assertFalse(door_admits_on_providers({"CL": {"ads": ["Pluto TV"], "free": ["Tubi"]}}))
+        self.assertFalse(door_admits_on_providers({"CL": {"ads": ["Netflix"], "free": ["Amazon Video"]}}))
         self.assertFalse(door_admits_on_providers({}))
         self.assertFalse(door_admits_on_providers({region: {"flatrate": [], "rent": [], "buy": []}
                                                    for region in CURATED_REGIONS}))
+
+    def test_d8_every_name_the_app_carries_admits_and_a_name_it_does_not_never_does(self):
+        asking = _item(BY_ID["K2"])                                         # 49 votes, old, quiet: it asks
+        self.assertEqual(door_verdict(asking, today=TODAY), DOOR_ASK)
+        self.assertFalse(passes_catalogue_door(asking, {}, today=TODAY))   # and nowhere to watch is a no
+        carried = sorted(supabase_client.ALLOWED_PROVIDERS)
+        self.assertGreater(len(carried), 0)
+        for name in carried:
+            with self.subTest(carried=name):
+                self.assertTrue(passes_catalogue_door(asking, {"CL": {"flatrate": [name]}}, today=TODAY))
+        # Three names the app does not carry, as rows P1, P2 and P4 write them.
+        outside = [name for case_id in ("P1", "P2", "P4") for kinds in BY_ID[case_id]["providers"].values()
+                   for names in kinds.values() for name in names]
+        self.assertEqual(outside, ["Rakuten TV", "Globoplay", "Netflix Kids"])
+        for name in outside:
+            with self.subTest(outside=name):
+                self.assertNotIn(name, supabase_client.ALLOWED_PROVIDERS)
+                self.assertFalse(passes_catalogue_door(asking, {"CL": {"flatrate": [name]}}, today=TODAY))
+                # Control: beside a name the app carries, the same list admits.
+                self.assertTrue(passes_catalogue_door(asking, {"CL": {"flatrate": [name, "Netflix"]}},
+                                                      today=TODAY))
 
     def test_d4_the_old_bars_fault_a_future_date_was_recent(self):
         a4 = BY_ID["A4"]
