@@ -4,7 +4,12 @@ any title that hasn't been enriched yet, regardless of when it was created.
 
 Selection comes from the server: public.enrichment_queue(p_limit), migration
 20261023170000 (fetch_queue below). Rows WHERE enriched_at IS NULL AND
-tmdb_missing_at IS NULL, in the order of what the app shows — in US theatres,
+tmdb_missing_at IS NULL that, since the catalogue's floor (15/12, migration
+20261215041611), deserve the catalogue (media_deserves_catalogue) or that
+somebody keeps (media_ids_in_use): 6,986 of the 43,749 such rows in the
+floor's rehearsal.
+The rest wait, not enriched, until one of the two is true. In the order of
+what the app shows — in US theatres,
 then inside a home-rail universe, then by popularity, then newest — capped at
 --limit (or the ENRICH_LIMIT env var, default 500) titles per run. It used to
 be a table select ordered newest created_at first, which never returned to the
@@ -12,8 +17,8 @@ rows a capped night left behind. That replaced the old created_at >= NOW() - Xh
 time-window query — a title missed by one run (nightly ran long,
 enrichment itself failed, etc.) is no longer orphaned forever; it just
 stays NULL and stays in the queue, served in the order above. Bare rows from
-bulk_import.py and sync_changes.py self-enrich the same way, no manual
-full-backfill needed.
+bulk_import.py and sync_changes.py self-enrich the same way once the queue
+serves them, no manual full-backfill needed.
 
 A row's enriched_at is stamped only if every step below ran without
 raising — an empty result (e.g. no trailer exists on TMDB) still counts as
@@ -58,7 +63,10 @@ Steps per title (in order):
                        to say "update is_in_theatres / is_streamable_now")
 
 After the titles comes the SUMMARY. Its remaining_null is read by
-count_remaining(): the run's last request to PostgREST, retried since
+count_remaining(): every row with enriched_at IS NULL AND tmdb_missing_at IS
+NULL, those the queue does not serve since the floor included (36,763 in
+that rehearsal), so an empty queue does not bring it to zero. It is the run's last
+request to PostgREST, retried since
 B5.13.1 on the queue's transient failures and with its waits (one helper,
 _retry_transient, shared with fetch_queue; a count that still fails after
 the third attempt ends the run red, with no SUMMARY and no refresh, as
@@ -211,11 +219,12 @@ def fetch_queue(db, limit: int) -> list[dict]:
 
 
 def count_remaining(db) -> int:
-    """The SUMMARY's remaining_null: the titles still waiting for the enrichment (enriched_at IS NULL
-    AND tmdb_missing_at IS NULL), counted by the server: the run's last request to PostgREST, read
-    after every write and before the refresh. Retried (B5.13.1) through _retry_transient, on the
-    queue's failures and with its waits; a count that still fails after the last attempt
-    propagates, as it did before."""
+    """The SUMMARY's remaining_null: every title with enriched_at IS NULL AND tmdb_missing_at IS
+    NULL, counted by the server, those the queue does not serve since the catalogue's floor
+    (15/12, migration 20261215041611) included, so it is not the queue's length. The run's last
+    request to PostgREST, read after every write and before the refresh. Retried (B5.13.1)
+    through _retry_transient, on the queue's failures and with its waits; a count that still
+    fails after the last attempt propagates, as it did before."""
     return _retry_transient(
         lambda: (
             db.client.table("media")

@@ -1015,9 +1015,12 @@ def refresh_materialized_caches() -> None:
         its own would re-rank a stale universe.
       - public.refresh_home_rail_universes(): media_new_at_home_universe, then
         media_coming_soon_universe.
-      - public.refresh_media_platform_universe() (B5.13): what Explore reads
-        with a platform chosen.
-      - public.refresh_media_title_order() (B5.13): what Explore reads A to Z.
+      - public.refresh_media_platform_universe() (B5.13):
+        media_platform_universe, what Explore reads with a platform chosen.
+      - public.refresh_media_title_order() (B5.13): media_title_order, what
+        Explore reads A to Z, then, since the catalogue's floor (15/12,
+        migration 20261215041611), media_catalogue, which reads it: the
+        titles that deserve the catalogue and have a cover.
     pg_cron runs all four every 6 h, at :17, :29, :41 and :53. Two callers
     run them too, so the app sees a run's rows now instead of at the next
     tick: the nightly bot, straight after its ingest, and since B5.13 the
@@ -1029,11 +1032,15 @@ def refresh_materialized_caches() -> None:
 
     CONCURRENTLY RUNS FINE INSIDE THEM. Unlike CREATE INDEX CONCURRENTLY,
     REFRESH MATERIALIZED VIEW CONCURRENTLY is allowed inside a transaction
-    block, so a PL/pgSQL body can issue it — the functions that use it do so,
-    and their pg_cron runs succeed. Readers are not blocked while a view rebuilds.
+    block, so a PL/pgSQL body can issue it. The two of B5.13 do, for each of
+    their views (their migrations, 20261214163451 and 20261214225056, and the
+    floor's for media_catalogue), and their pg_cron runs succeed. Readers are
+    not blocked while a view rebuilds.
 
     WHY A DIRECT CONNECTION AND NOT db.client.rpc(). The functions are
-    executable as postgres — the role DATABASE_URL connects as. The
+    executable as postgres — the role DATABASE_URL connects as (the two of
+    B5.13 are SECURITY DEFINER, owned by postgres, executable by postgres
+    and service_role only, by their migrations). The
     PostgREST roles behind SUPABASE_KEY are not the path: EXECUTE on
     refresh_home_rail_universes is not granted to service_role, and PostgREST
     sessions carry an 8 s statement_timeout that a full refresh can exceed.
