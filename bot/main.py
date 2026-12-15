@@ -1017,19 +1017,18 @@ def refresh_materialized_caches() -> None:
         media_coming_soon_universe.
       - public.refresh_media_platform_universe() (B5.13):
         media_platform_universe, one row per title on any of Explore's
-        platform chips; Explore with a platform chosen reads it joined,
-        since the catalogue's floor (15/12, migration 20261215041611), with
+        platform chips, which get_media_on_platforms reads joined, since the
+        catalogue's floor (15/12, migration 20261215041611), with
         media_catalogue.
       - public.refresh_media_title_order() (B5.13): media_title_order, the
         store of every title's place in the alphabet, then, since the floor,
         media_catalogue, which reads it: the titles that deserve the
-        catalogue and have a cover, what Explore reads A to Z
-        (get_media_by_title) and with a platform chosen
-        (get_media_on_platforms). get_media_catalogue reads it for date and
-        score too, but by the floor's own header those two sorts with no
-        platform read media directly until the app calls that function. A
-        new cover reaches the lists that read media_catalogue only once this
-        step has run.
+        catalogue and have a cover. Three server functions read
+        media_catalogue: get_media_by_title (A to Z), get_media_on_platforms
+        (a platform chosen) and get_media_catalogue (date or score, no
+        platform). A build of the app shows what they answer for the sorts
+        it asks them for, and nothing here depends on which build that is.
+        A new cover reaches what they answer only once this step has run.
     pg_cron runs all four every 6 h, at :17, :29, :41 and :53. Two callers
     run them too, so the app sees a run's rows now instead of at the next
     tick: the nightly bot, straight after its ingest, and since B5.13 the
