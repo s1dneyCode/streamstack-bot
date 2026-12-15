@@ -54,7 +54,8 @@ Changed ids are batch-checked against the DB first, then split two ways:
 
 TMDB-side deletions are caught in several places: the refresh branch above,
 main.py's Step 10 weekly provider re-verify, and enrich_new_titles.py's
-Step 0 base detail check for anything not yet enriched.
+Step 0 base detail check for anything not yet enriched that its queue
+serves (since the catalogue's floor, 15/12, not every such row).
 
 Run via:
     python -m bot.sync_changes

@@ -1023,9 +1023,13 @@ def refresh_materialized_caches() -> None:
       - public.refresh_media_title_order() (B5.13): media_title_order, the
         store of every title's place in the alphabet, then, since the floor,
         media_catalogue, which reads it: the titles that deserve the
-        catalogue and have a cover, what Explore reads A to Z, by date or
-        by score, and with a platform chosen. A new cover reaches those
-        lists only once this step has run.
+        catalogue and have a cover, what Explore reads A to Z
+        (get_media_by_title) and with a platform chosen
+        (get_media_on_platforms). get_media_catalogue reads it for date and
+        score too, but by the floor's own header those two sorts with no
+        platform read media directly until the app calls that function. A
+        new cover reaches the lists that read media_catalogue only once this
+        step has run.
     pg_cron runs all four every 6 h, at :17, :29, :41 and :53. Two callers
     run them too, so the app sees a run's rows now instead of at the next
     tick: the nightly bot, straight after its ingest, and since B5.13 the
