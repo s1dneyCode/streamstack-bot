@@ -304,12 +304,27 @@ class SpamAndGatesTest(_DoorTestCase):
         self.assertEqual(door_verdict(dict(movie, title=lone), today=TODAY), DOOR_ADMIT)
 
 
-class OldBarTest(unittest.TestCase):
+# sha256 of inspect.getsource(passes_sync_quality_filter), carriage returns removed: the def
+# block exactly as 55d5d47 (before B5.13) has it, 36 lines from its def line to its return.
+OLD_BAR_SHA256 = "6b6c1ce5aa94f4df2894de093a7098e31102bec5212e013c6107204dd8578ad6"
+
+
+class OldBarTest(_DoorTestCase):
 
     def test_the_old_bar_and_its_constants_stay_untouched(self):
         self.assertEqual((filters.SYNC_MIN_VOTE_COUNT, filters.SYNC_MIN_POPULARITY, filters.SYNC_RECENCY_DAYS),
                          (3, 2.0, 730))
         self.assertTrue(callable(passes_sync_quality_filter))
+
+    def test_the_old_bars_text_is_the_one_55d5d47_had(self):
+        # The values above do not pin the body: a clause dropped or a >= turned into > would keep
+        # them, and D4's one item. The text does.
+        source = inspect.getsource(passes_sync_quality_filter).replace("\r", "")
+        # Positive control: the text hashed is the old bar's whole def block, not another one.
+        self.assertTrue(source.startswith("def passes_sync_quality_filter(item: dict) -> bool:\n"), source[:80])
+        self.assertIn("SYNC_RECENCY_DAYS", source)
+        self.assertEqual(len(source.splitlines()), 36)
+        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), OLD_BAR_SHA256)
 
 
 if __name__ == "__main__":
