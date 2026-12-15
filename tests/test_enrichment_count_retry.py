@@ -46,11 +46,14 @@ Q10 the helper hands every failure to fail_fast before it decides to retry:
     the message and each before that attempt's wait, and the rows.
 Q11 a count the server leaves out (postgrest's APIResponse.count is None) is
     remaining_null=0, as before the retry.
+Q12 each retry line is printed before the wait it announces, so a job
+    cancelled during a wait has already logged why it waits.
 
 (Q8b, Q10 and Q11 from the second read-only review: each closes a mutation
 that passed the whole suite on e70ae7f. Q8c and Q10's order from the third:
 fail_fast called only before a raise and after each wait passed the whole
-suite on 1674272.)
+suite on 1674272. Q12 from the fourth: the wait moved above its line passed
+the whole suite on cae8b0c.)
 
 Fakes only: tests/test_regional_sites.py's database and TMDb client, with the
 count read scripted; time.sleep and the refresh are recorders. No network, no
@@ -340,6 +343,31 @@ class HelperFailFastTest(unittest.TestCase):
         # Control: a call that answers at once is no failure, and fail_fast sees nothing.
         result, seen, sleeps = run([ROWS])
         self.assertEqual((result, seen, sleeps), (ROWS, [], []))
+
+
+class RetryLineTest(unittest.TestCase):
+
+    def test_q12_each_retry_line_is_printed_before_its_wait(self):
+        outcomes = [_postgrest("57014", STATEMENT_TIMEOUT), _postgrest("57014", STATEMENT_TIMEOUT), ROWS]
+        out, waits = io.StringIO(), []
+
+        def call():
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        # Each wait records its delay and everything printed when it began.
+        with mock.patch.object(enrich_new_titles.time, "sleep", lambda delay: waits.append((delay, out.getvalue()))), \
+                contextlib.redirect_stdout(out):
+            result = enrich_new_titles._retry_transient(call, "probe")
+
+        first, second = _retry_line(1, 2, "probe"), _retry_line(2, 4, "probe")
+        self.assertEqual(result, ROWS)
+        self.assertEqual(waits, [(2, first + "\n"), (4, first + "\n" + second + "\n")])
+        # Control: the run printed these two lines and nothing else, so a wait that began with fewer printed
+        # began before its own line.
+        self.assertEqual(out.getvalue().splitlines(), [first, second])
 
 
 class CountLeftOutTest(_CountRetryTestCase):
