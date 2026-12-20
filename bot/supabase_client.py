@@ -61,6 +61,13 @@ Expected schema (create once in the Supabase dashboard / migrations):
         trakt_related_synced_at timestamptz -- NULL until sync_trakt.py Phase B populates this
                                              -- row's media_related rows; drives that phase's
                                              -- state scan, same pattern as enriched_at
+        origin_country       text[]   -- B5.15: media_pais_origen_20261220_migracion.sql; both
+        production_countries text[]   -- nullable. NULL = never read; {} = read, TMDb lists
+                                      -- none. ISO 3166-1 codes in TMDb's order, parsed by
+                                      -- tmdb.title_countries from any detail answer, written
+                                      -- by update_title_countries through
+                                      -- write_title_countries (one UPDATE by id, only the
+                                      -- keys the detail carried)
         created_at      timestamptz   DEFAULT now()
         updated_at      timestamptz   DEFAULT now()
 
@@ -154,7 +161,7 @@ import httpx  # supabase's own transport (installed with it): its errors are the
 
 from supabase import create_client, Client
 
-from .tmdb import regional_certifications, regional_release_dates, title_translations
+from .tmdb import COUNTRY_KEYS, regional_certifications, regional_release_dates, title_countries, title_translations
 
 _BAYES_M = 500    # minimum votes threshold
 _BAYES_C = 72.07  # global mean score
@@ -446,6 +453,54 @@ def translation_failure(exc: BaseException) -> str:
     error's kind, its message cut at 200 characters, and its code)."""
     if is_missing_table(exc):
         return f"the server has no public.{TRANSLATIONS_TABLE} — apply {TRANSLATIONS_MIGRATION}"
+    return regional_failure(exc)
+
+
+# A title's countries (B5.15): two nullable text[] columns of public.media, one
+# migration (written by Claude on 20/12).
+ORIGIN_MIGRATION = "media_pais_origen_20261220_migracion.sql"
+_MISSING_COLUMN_CODES = {"PGRST204", "42703"}
+
+
+def is_missing_column(exc: BaseException) -> bool:
+    """True when the server says a column does not exist: PostgREST's PGRST204
+    ("Could not find the '…' column of '…' in the schema cache") or Postgres's
+    42703 (undefined column)."""
+    return str(getattr(exc, "code", None)) in _MISSING_COLUMN_CODES
+
+
+def write_title_countries(db, media_id: str, media_type: str, detail, counts: dict | None = None) -> int:
+    """
+    One title's countries (B5.15) — the one call of the four sites (the
+    nightly's Steps 9 and 10, sync_changes' refresh, the enrichment), on
+    write_title_translations' pattern, from the detail each already holds.
+
+    *detail* is any TMDb movie or TV detail answer, whatever it has appended:
+    tmdb.title_countries parses its origin_country and production_countries,
+    *db*'s update_title_countries writes them, ONE UPDATE of public.media by
+    id carrying only the keys the detail carried — a key TMDb did not send is
+    never written as {}. Nothing to write (no detail, or neither key) makes no
+    request. *media_type* is unused (both keys share one shape); it keeps the
+    four sites' call the same as their other writes'. Returns the rows
+    written, 0 or 1. A failed write raises: the caller prints one line
+    (country_failure) and counts it.
+
+    *counts*, when given, gains country_rows once the write lands; a write
+    that raises adds nothing.
+    """
+    countries = title_countries(detail)
+    counts = counts if counts is not None else {}
+    rows = db.update_title_countries(media_id, countries) if countries else 0
+    counts["country_rows"] = counts.get("country_rows", 0) + rows
+    return rows
+
+
+def country_failure(exc: BaseException) -> str:
+    """What the one line of a failed countries write says: the migration to
+    apply when public.media lacks the columns; otherwise regional_failure's
+    line (the error's kind, its message cut at 200 characters, and its code)."""
+    if is_missing_column(exc):
+        return f"the server has no public.media.{' or '.join(COUNTRY_KEYS)} — apply {ORIGIN_MIGRATION}"
     return regional_failure(exc)
 
 
@@ -946,6 +1001,27 @@ class SupabaseClient:
         rows = _dedupe_by_conflict_key(rows, ("media_id", "locale"))
         self.client.table(TRANSLATIONS_TABLE).upsert(rows, on_conflict="media_id,locale").execute()
         return len(rows)
+
+    def update_title_countries(self, media_id: str, countries: dict[str, list[str]] | None) -> int:
+        """
+        Write one title's countries into public.media (B5.15): ONE UPDATE by
+        id of origin_country and production_countries as tmdb.title_countries
+        parses them, carrying only the keys given — a key not given keeps its
+        column as it is (NULL stays never read), and an empty list writes {}
+        (read, TMDb lists none). A key that is not one of the two is never
+        sent.
+
+        Nothing to write makes no request and returns 0; otherwise returns 1
+        once the UPDATE was sent without raising — like the other writers here,
+        it counts what it sent: a PATCH whose id matches no row (the title
+        deleted meanwhile) is not an error, and still counts 1. Raises on
+        failure — never returns 0 to mean "failed silently."
+        """
+        payload = {key: list(codes) for key, codes in (countries or {}).items() if key in COUNTRY_KEYS}
+        if not payload:
+            return 0
+        self.client.table("media").update(payload).eq("id", media_id).execute()
+        return 1
 
     def upload_image(self, bucket: str, path: str, image_bytes: bytes, content_type: str = "image/jpeg",
                      cache_seconds: int | None = None) -> str | None:

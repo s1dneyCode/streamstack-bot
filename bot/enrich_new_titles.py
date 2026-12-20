@@ -56,7 +56,13 @@ Steps per title (in order):
                        a count (SUMMARY translation_errors), never the row's; an
                        answer without the appended key counts
                        translation_payload_missing
-  7. Runtime        — fetch runtime minutes (movies only, skipped if already set)
+  6d. Countries     — origin_country and production_countries (B5.15, two text[]
+                       columns of public.media), top-level fields of Step 0's
+                       answer; no request of its own, and nothing when Step 0
+                       failed. Best-effort: a failure is one line and a count
+                       (country_errors, on the COUNTRIES line after the
+                       SUMMARY), never the row's
+  7. Runtime       — fetch runtime minutes (movies only, skipped if already set)
   8. Genres         — fill genres array (skipped if already set)
   9. States         — update is_streamable_now (always runs, no API call); never writes
                        is_in_theatres since B3.1 — daily_verify.py owns it (this line used
@@ -90,8 +96,8 @@ import httpx  # supabase's own transport (installed with it): its errors are the
 import requests
 
 from .tmdb import TmdbClient, has_translations, regional_append
-from .supabase_client import (SupabaseClient, regional_failure, translation_failure, write_regional_info,
-                              write_title_translations)
+from .supabase_client import (SupabaseClient, country_failure, regional_failure, translation_failure,
+                              write_regional_info, write_title_countries, write_title_translations)
 from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
@@ -319,6 +325,10 @@ def main() -> None:
         "translation_rows":            0,
         "translation_errors":          0,
         "translation_payload_missing": 0,
+        # B5.15: Step 6d's rows and failures (never in errors), on the
+        # COUNTRIES line after the SUMMARY.
+        "country_rows":   0,
+        "country_errors": 0,
     }
     enriched_count = 0
 
@@ -560,6 +570,19 @@ def main() -> None:
                     stats["translation_errors"] += 1
                     print(f"[ENRICH]   translations: failed — {translation_failure(exc)}")
 
+        # ── Step 6d: Countries (B5.15) ───────────────────────────────────
+        # origin_country and production_countries, top-level fields of Step 0's
+        # answer. When Step 0 failed there is no request of its own: the next
+        # sync or the backfill brings them. Best-effort: a failure is one line
+        # and a count, and never sets row_had_error.
+        if base_ok:
+            try:
+                if write_title_countries(db, media_id, media_type, base_detail, counts=stats):
+                    print("[ENRICH]   countries: written")
+            except Exception as exc:
+                stats["country_errors"] += 1
+                print(f"[ENRICH]   countries: failed — {country_failure(exc)}")
+
         # ── Step 7: Runtime (movies only) ───────────────────────────────
         if media_type == "movie" and not row.get("runtime"):
             try:
@@ -662,6 +685,9 @@ def main() -> None:
         f"translation_rows={stats['translation_rows']} translation_errors={stats['translation_errors']} "
         f"translation_payload_missing={stats['translation_payload_missing']}"
     )
+    # B5.15: the countries' counts, on a line of their own, so that the SUMMARY
+    # keeps the keys its tests pin.
+    print(f"[ENRICH] COUNTRIES country_rows={stats['country_rows']} country_errors={stats['country_errors']}")
 
     # B5.13: the work is done, so rebuild the app's views from it: the SAME
     # refresh the nightly bot runs (bot/main.py), whose failure never fails a

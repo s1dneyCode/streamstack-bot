@@ -78,7 +78,8 @@ import requests
 from .tmdb import TmdbClient, has_translations, regional_append
 from .supabase_client import (SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS, regional_failure,
                               translation_failure, write_regional_info, write_title_translations,
-                              count_dropped_providers, dropped_providers_line)
+                              count_dropped_providers, dropped_providers_line, country_failure,
+                              write_title_countries)
 from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 
 DEFAULT_WINDOW_HOURS = 24
@@ -372,6 +373,9 @@ def main() -> None:
     # B5.12: the Spanish title and synopsis, from the same call (`translations`
     # appended last) — best-effort, counted in the SUMMARY.
     translation      = {"translation_rows": 0, "translation_errors": 0, "translation_payload_missing": 0}
+    # B5.15: the title's countries, top-level fields of the same answer —
+    # best-effort, counted on the COUNTRIES line after the SUMMARY.
+    country          = {"country_rows": 0, "country_errors": 0}
 
     for tmdb_id, media_type in existing_candidates:
         entry = existing_map[tmdb_id]
@@ -516,6 +520,15 @@ def main() -> None:
                 translation["translation_errors"] += 1
                 print(f"[CHANGES]   {media_type}/{tmdb_id}: translations failed — {translation_failure(exc)}")
 
+        # B5.15: the title's countries from the same answer — on its own,
+        # whatever became of the writes above; a failure is one line and a
+        # count, never the title's.
+        try:
+            write_title_countries(db, media_id, media_type, detail, counts=country)
+        except Exception as exc:
+            country["country_errors"] += 1
+            print(f"[CHANGES]   {media_type}/{tmdb_id}: countries failed — {country_failure(exc)}")
+
     print(
         f"[CHANGES] Refresh done. {refreshed} refreshed, {refresh_missing} flagged missing, "
         f"{type_mismatches} skipped (media_type mismatch), {refresh_errors} errors."
@@ -542,6 +555,8 @@ def main() -> None:
     print(f"[CHANGES] ENTRANCE_PROVIDERS recorded={entrance_recorded} with_platforms={entrance_with_platforms} "
           f"errors={entrance_errors}")
     print(dropped_providers_line("CHANGES", dropped_providers))
+    # B5.15: the refresh's countries, on a line of their own for the same reason.
+    print(f"[CHANGES] COUNTRIES country_rows={country['country_rows']} country_errors={country['country_errors']}")
 
 
 if __name__ == "__main__":

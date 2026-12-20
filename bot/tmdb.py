@@ -264,6 +264,52 @@ def title_translations(detail, media_type: str,
     return found
 
 
+# A title's countries (B5.15): the two keys of TMDb's movie and TV detail
+# answers that name them, kept in public.media's two text[] columns of the same
+# names (migration media_pais_origen_20261220_migracion.sql).
+COUNTRY_KEYS = ("origin_country", "production_countries")
+
+
+def _country_code(value) -> str | None:
+    """A country code stripped and uppercased; None when it is not a string, or
+    empty once stripped."""
+    if not isinstance(value, str):
+        return None
+    return value.strip().upper() or None
+
+
+def title_countries(detail) -> dict[str, list[str]]:
+    """
+    A title's countries (B5.15): {"origin_country": [...],
+    "production_countries": [...]}, from a movie or TV DETAIL answer, whatever
+    it has appended — both are top-level fields of the detail itself. Pure: no
+    request.
+
+    origin_country is TMDb's list of ISO 3166-1 codes; production_countries
+    is its list of {iso_3166_1, name} objects, reduced to the codes. Each code
+    is stripped and uppercased; a duplicate is dropped, TMDb's order kept.
+    Nothing else is filtered: a historical code (SU, XC) stays. What is not a
+    code at all (not a string, blank, an object without iso_3166_1) is
+    skipped.
+
+    ONLY the keys the detail carries: a key present with an empty list gives
+    [] (read, TMDb lists none); a key absent, or not a list, gives no key —
+    never [] for something TMDb was not asked. A None or non-dict detail gives
+    {}.
+    """
+    if not isinstance(detail, dict):
+        return {}
+    found: dict[str, list[str]] = {}
+    for key in COUNTRY_KEYS:
+        values = detail.get(key)
+        if not isinstance(values, list):
+            continue
+        if key == "production_countries":
+            values = [v.get("iso_3166_1") if isinstance(v, dict) else None for v in values]
+        found[key] = list(dict.fromkeys(c for c in map(_country_code, values) if c is not None))
+    return found
+
+
 class TmdbClient:
     """Thin wrapper around the TMDB REST API."""
 

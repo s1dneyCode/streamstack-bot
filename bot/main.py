@@ -27,7 +27,8 @@ from .tmdb import TmdbClient, has_translations, regional_append
 from .omdb import OmdbClient
 from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS,
                               regional_failure, translation_failure, write_regional_info,
-                              write_title_translations, count_dropped_providers, dropped_providers_line)
+                              write_title_translations, count_dropped_providers, dropped_providers_line,
+                              country_failure, write_title_countries)
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
@@ -287,6 +288,10 @@ def main() -> None:
     # answered without the appended key. (write_title_translations also adds
     # one count per locale to this dict; the SUMMARY does not print them.)
     translation = {"translation_rows": 0, "translation_errors": 0, "translation_payload_missing": 0}
+    # B5.15: the title's countries (origin_country, production_countries),
+    # written by Steps 9 and 10 from the same detail — top-level fields, so no
+    # append. Best-effort, counted on the COUNTRIES line after the SUMMARY.
+    country = {"country_rows": 0, "country_errors": 0}
     # B5.14: every provider name Steps 9 and 10 leave out for not being in
     # ALLOWED_PROVIDERS, counted (count_dropped_providers); the DROPPED_PROVIDERS
     # line after the SUMMARY names the most dropped.
@@ -445,6 +450,14 @@ def main() -> None:
                     except Exception as exc:
                         translation["translation_errors"] += 1
                         print(f"[BOT] Step 9 {title}: translations failed — {translation_failure(exc)}")
+            # B5.15: the title's countries from the same detail (translations_detail
+            # is the detail as it answered, None when the call failed, which
+            # writes nothing) — on its own; a failure is one line and a count.
+            try:
+                write_title_countries(db, media_id, media_type, translations_detail, counts=country)
+            except Exception as exc:
+                country["country_errors"] += 1
+                print(f"[BOT] Step 9 {title}: countries failed — {country_failure(exc)}")
         else:
             step9_failed += 1
         print(f"[BOT] Step 9 {index}/{total}: {title} (status={status or 'unknown'})")
@@ -586,6 +599,15 @@ def main() -> None:
             except Exception as exc:
                 translation["translation_errors"] += 1
                 print(f"[BOT] Step 10 {title}: translations failed — {translation_failure(exc)}")
+
+        # B5.15: the title's countries from the same answer — on its own,
+        # whatever became of the writes above; a failure is one line and a
+        # count, never the title's.
+        try:
+            write_title_countries(db, media_id, media_type, detail, counts=country)
+        except Exception as exc:
+            country["country_errors"] += 1
+            print(f"[BOT] Step 10 {title}: countries failed — {country_failure(exc)}")
 
     print(f"[BOT] Step 10 done. {reverified} titles re-verified (providers + popularity/status), {step10_missing} flagged missing, {step10_errors} errors.")
 
@@ -993,6 +1015,8 @@ def main() -> None:
     )
     # B5.14: on a line of its own, so that the SUMMARY keeps its keys.
     print(dropped_providers_line("BOT", dropped_providers))
+    # B5.15: the countries' counts, on a line of their own for the same reason.
+    print(f"[BOT] COUNTRIES country_rows={country['country_rows']} country_errors={country['country_errors']}")
 
 
 # The end-of-run refresh, of the nightly bot and, since B5.13, of the
