@@ -75,7 +75,9 @@ fail-fast reads and their migration, the cursor key, the row counts' names
 (stats, take, the SUMMARY), the failure line, the write's name in a stop or a
 retry line, the log prefix and the pool's thread name. run() takes one
 (REGIONS_WALK by default), so one walker serves both; everything above holds
-for either.
+for either. Since B5.15 backfill_countries.py is the third, and a Walk also
+names what the fail-fast selects from each table (`probe`, media_id unless a
+walk says otherwise: the countries walk reads its two columns on media).
 
 Requires TMDB_API_KEY, SUPABASE_URL and SUPABASE_KEY. It never writes media.
 
@@ -127,6 +129,8 @@ class Walk(NamedTuple):
     row_counts: tuple[str, ...]     # the names `write` counts under, as the SUMMARY prints them
     failure: Callable               # (exc) -> the failure line's text
     write_name: str                 # the write in a stop or a retry line: "the regional write"
+    probe: str = "media_id"         # what the fail-fast selects from each table (B5.15: the
+                                    # countries walk reads its columns on media, which has no media_id)
 
 
 def _regional_payload(tmdb, tmdb_id: int, media_type: str):
@@ -297,7 +301,7 @@ def run(db, tmdb, *, clock, sleep=time.sleep, budget_min: int = DEFAULT_REGIONS_
     for table in walk.tables:
         try:
             _call(walk, f"the check of public.{table}",
-                  lambda table=table: db.client.table(table).select("media_id").limit(1).execute(), sleep)
+                  lambda table=table: db.client.table(table).select(walk.probe).limit(1).execute(), sleep)
         except _Stop as stop:
             if stop.missing:
                 print(f"{walk.prefix} ERROR: the server has no public.{table} — apply {walk.migration} "
