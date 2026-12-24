@@ -522,6 +522,9 @@ def country_failure(exc: BaseException) -> str:
 PROVIDERS_EMPTY_GRACE_DAYS = 14
 PROVIDERS_EXPIRY_CAP = 60
 EMPTY_MIGRATION = "media_plataformas_vacias_20261223_migracion.sql"
+# B5.16 · 2: for how many days from its mark get_titles_to_reverify serves a
+# marked title ahead of the hot lane, every 4 days: before it expires and after.
+PROVIDERS_EMPTY_RECHECK_WINDOW_DAYS = 30
 # The read each site already made for rt_score, widened: still one request.
 # has_flatrate and has_rent_buy are kept by the server from the rows (the
 # triggers on streaming_availability); one is true exactly when a row exists.
@@ -1557,6 +1560,14 @@ class SupabaseClient:
           - TV released ≤ 30 days ago, not streamable               — every 3 days
           - TV released 30-90 days ago, not streamable              — every 7 days
           - TV released > 90 days ago, not streamable               — every 7 days
+        and, since B5.16, ahead of those buckets, one read of the MARKED titles
+        (providers_empty_since within PROVIDERS_EMPTY_RECHECK_WINDOW_DAYS, 30,
+        days; last checked before three days ago) — every 4 days, the 3-day
+        rule comparing dates. They head the list, the oldest-first cut never
+        drops them, and they take places in hot_budget, never add one: the
+        buckets fill what is left, deduped against them, and so is the cold
+        lane. A hot_budget of 0 makes no such read; a server without the column
+        gets one line naming EMPTY_MIGRATION and the lanes as before.
 
         COLD lane (cold_slice, default 500, env REVERIFY_COLD_SLICE) — the
         old non-streamable movie catalog:
@@ -1628,6 +1639,35 @@ class SupabaseClient:
         hot_results: list[dict] = []
         cold_results: list[dict] = []
         seen: set[int] = set()
+
+        # ── MARKED titles (B5.16) ───────────────────────────────────────
+        # A title whose last valid answer kept no carried name
+        # (providers_empty_since, EmptyProviders) is asked again every 4 days
+        # (the 3-day rule compares dates) for PROVIDERS_EMPTY_RECHECK_WINDOW_DAYS
+        # from that answer: before the 14 days that expire its rows, and after,
+        # so a title TMDb lists again gets them back in days. One read, before
+        # the hot buckets; its rows head the list and the oldest-first cut below
+        # never drops them. They take places in hot_budget, never add one: the
+        # buckets fill what is left, and the cold lane is deduped against them.
+        marked: list[dict] = []
+        if hot_budget > 0:
+            recheck_since = (today - timedelta(days=PROVIDERS_EMPTY_RECHECK_WINDOW_DAYS)).isoformat()
+            try:
+                marked = (self.client.table("media").select(cols)
+                    .gte("providers_empty_since", recheck_since)
+                    .lt("streaming_last_checked", three_days_ago)
+                    .is_("tmdb_missing_at", "null")
+                    .order("streaming_last_checked", desc=False, nullsfirst=True)
+                    .limit(hot_budget)
+                    .execute()).data or []
+            except Exception as exc:
+                if is_missing_column(exc):
+                    print(f"[Supabase] WARNING: the server has no public.media.providers_empty_since — apply "
+                          f"{EMPTY_MIGRATION}; tonight's queue has no marked titles, the lanes as before.")
+                else:
+                    print(f"[Supabase] Error fetching the marked titles to reverify: {exc}")
+                marked = []
+            seen.update(row["id"] for row in marked)
 
         def _add(rows: list[dict]) -> None:
             for row in rows:
@@ -1730,12 +1770,16 @@ class SupabaseClient:
             print(f"[Supabase] Error fetching titles to reverify: {exc}")
 
         # Re-sort the merged HOT set (each bucket was only locally sorted),
-        # nulls/never-checked first, then cap to hot_budget — the titles cut
-        # here are simply the freshest-checked, which wait one more day.
+        # nulls/never-checked first, then cap to what the marked titles left of
+        # hot_budget (all of it when none is marked) — the titles cut here are
+        # simply the freshest-checked, which wait one more day. The marked
+        # titles go in front, never cut.
         hot_results.sort(key=lambda r: r.get("streaming_last_checked") or "")
-        if len(hot_results) > hot_budget:
-            print(f"[Supabase] {len(hot_results)} hot titles stale, capping to the {hot_budget} oldest-checked tonight.")
-            hot_results = hot_results[:hot_budget]
+        room = hot_budget - len(marked)
+        if len(hot_results) > room:
+            print(f"[Supabase] {len(hot_results)} hot titles stale, capping to the {room} oldest-checked tonight.")
+            hot_results = hot_results[:room]
+        hot_results = marked + hot_results
 
         # ── COLD lane ────────────────────────────────────────────────────
         # Old non-streamable catalog movies, in two reads that together

@@ -189,8 +189,10 @@ def _lane(rows, cold_slice, limit=None):
 
 
 def _cold_requests(requests):
-    """The requests after the hot lane's eight."""
-    return requests[8:]
+    """The requests after the hot lane's eight and, since B5.16, the marked read that heads them when the hot
+    budget is above 0 (tests/test_marked_lane.py pins it)."""
+    marked = 1 if requests and any(n == "gte" and a[0] == "providers_empty_since" for n, a, _ in requests[0]) else 0
+    return requests[8 + marked:]
 
 
 def _filters(chain):
@@ -259,7 +261,7 @@ class ColdLaneOrderTest(unittest.TestCase):
     def test_c4_a_slice_of_0_reads_nothing(self):
         ids, requests = _lane(POOL, cold_slice=0, limit=10)
         self.assertEqual(_cold_requests(requests), [])
-        self.assertEqual(len(requests), 8)                # the hot lane's eight, nothing else
+        self.assertEqual(len(requests), 9)                # B5.16's marked read and the hot lane's eight, nothing else
         # Positive control: a slice of 1 reads the cold lane.
         ids, requests = _lane(POOL, cold_slice=1, limit=11)
         self.assertEqual(len(_cold_requests(requests)), 1)
@@ -277,7 +279,8 @@ class ColdLaneOrderTest(unittest.TestCase):
             return ("or_", (f"streaming_last_checked.is.null,streaming_last_checked.lt.{day}",))
 
         today = TODAY.isoformat()
-        self.assertEqual(requests, [
+        # After B5.16's marked read, which heads them (tests/test_marked_lane.py pins it).
+        self.assertEqual(requests[1:], [
             chain(("gt", ("release_date", today)), stale(SEVEN)),
             chain(("eq", ("is_in_theatres", True)), ("lte", ("release_date", today)),
                   ("gte", ("release_date", SIXTY)), ("lt", ("streaming_last_checked", SEVEN))),
