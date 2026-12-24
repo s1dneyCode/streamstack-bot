@@ -68,6 +68,11 @@ Expected schema (create once in the Supabase dashboard / migrations):
                                       -- by update_title_countries through
                                       -- write_title_countries (one UPDATE by id, only the
                                       -- keys the detail carried)
+        providers_empty_since timestamptz -- B5.16: media_plataformas_vacias_20261223_migracion.sql.
+                                      -- NULL = the last valid answer kept a name, or nothing
+                                      -- was stored; else when a re-check (Step 10, sync_changes'
+                                      -- refresh) first found no carried name for a title with
+                                      -- rows. 14 days on, the rows go (EmptyProviders)
         created_at      timestamptz   DEFAULT now()
         updated_at      timestamptz   DEFAULT now()
 
@@ -504,6 +509,170 @@ def country_failure(exc: BaseException) -> str:
     return regional_failure(exc)
 
 
+# B5.16: a title TMDb stops listing loses its old platforms after
+# PROVIDERS_EMPTY_GRACE_DAYS. The two writers that re-check an existing title
+# (the nightly's Step 10, sync_changes' refresh) reconcile its
+# streaming_availability rows only when TMDb's answer keeps a name in
+# ALLOWED_PROVIDERS; an answer that keeps none used to leave the rows, and
+# is_streamable_now, as they were for good. public.media.providers_empty_since
+# (Claude's migration of 23/12; NULL = the last valid answer kept a name, or
+# nothing was stored) marks the first such answer, and the rows go once it is
+# 14 days old. PROVIDERS_EXPIRY_CAP is how many titles one run may expire (the
+# two jobs together saw 26 empty answers on 23/12).
+PROVIDERS_EMPTY_GRACE_DAYS = 14
+PROVIDERS_EXPIRY_CAP = 60
+EMPTY_MIGRATION = "media_plataformas_vacias_20261223_migracion.sql"
+# The read each site already made for rt_score, widened: still one request.
+# has_flatrate and has_rent_buy are kept by the server from the rows (the
+# triggers on streaming_availability); one is true exactly when a row exists.
+EMPTY_READ_COLUMNS = "rt_score, has_flatrate, has_rent_buy, providers_empty_since"
+EMPTY_PROVIDERS_KEYS = ("marked", "waiting", "expired", "capped", "cleared", "payload_missing")
+_EMPTY_COUNTED = {"mark": "marked", "wait": "waiting", "expire": "expired", "capped": "capped",
+                  "clear": "cleared", "missing": "payload_missing"}
+# What Step 10's per-title line says after "(no provider results — " when no name was kept.
+_EMPTY_NOTES = {"mark": "marked", "expire": "EXPIRED", "capped": "capped", "missing": "payload missing",
+                "none": "nothing stored", "clear": "cleared"}
+
+
+def providers_payload_ok(detail) -> bool:
+    """True when *detail* answered about providers: its appended
+    detail["watch/providers"] is a dict whose "results" is a dict (TMDb answers
+    {"results": {}} for a title it has no provider data for). Anything else (the
+    key absent, None, a list, no "results") is not an answer about providers."""
+    payload = detail.get("watch/providers") if isinstance(detail, dict) else None
+    return isinstance(payload, dict) and isinstance(payload.get("results"), dict)
+
+
+def empty_providers_action(*, payload_ok: bool, has_providers: bool, has_rows: bool,
+                           empty_since: datetime | None, now: datetime, expired_this_run: int) -> str:
+    """
+    What a re-check does about a title's providers (B5.16). Pure: no clock, no
+    request. *now* and *empty_since* are aware datetimes (*empty_since*, the
+    title's providers_empty_since, may be None); *has_providers* is whether the
+    answer kept a name in ALLOWED_PROVIDERS; *has_rows* whether the title has
+    streaming_availability rows; *expired_this_run* how many titles this run
+    has already expired.
+
+      "missing"  the answer is not about providers (not *payload_ok*): touch nothing
+      "clear"    a kept name, and a mark to drop
+      "none"     a kept name and no mark; or no name kept and nothing stored
+      "mark"     no name kept, rows, no mark yet: mark it now, keep the rows
+      "wait"     no name kept, marked less than PROVIDERS_EMPTY_GRACE_DAYS ago
+      "capped"   due to expire, but the run has expired PROVIDERS_EXPIRY_CAP titles
+      "expire"   due: delete the rows, is_streamable_now false, keep the mark
+    """
+    if not payload_ok:
+        return "missing"
+    if has_providers:
+        return "clear" if empty_since is not None else "none"
+    if not has_rows:
+        return "none"
+    if empty_since is None:
+        return "mark"
+    if now - empty_since < timedelta(days=PROVIDERS_EMPTY_GRACE_DAYS):
+        return "wait"
+    if expired_this_run >= PROVIDERS_EXPIRY_CAP:
+        return "capped"
+    return "expire"
+
+
+def _aware_stamp(value) -> datetime | None:
+    """A timestamptz as PostgREST answers it, as an aware datetime (naive read as
+    UTC); None for None or a value that does not parse."""
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
+class EmptyProviders:
+    """
+    The 14-day rule at one site for one run (B5.16): the nightly's Step 10 and
+    sync_changes' refresh each hold one, so the two cannot drift (record_providers'
+    precedent). *prefix* is the run's log prefix, "BOT" or "CHANGES".
+
+    read() is the row the site reads for rt_score, widened; apply() adds what
+    the rule decides to the media update the site is about to send (deleting
+    the rows first for a title that expires); line() is the run's
+    EMPTY_PROVIDERS line. A server without the column makes the rule inert for
+    the rest of the run: one line naming EMPTY_MIGRATION, then the site reads
+    rt_score alone and keeps every title's platforms, as before B5.16.
+    """
+
+    def __init__(self, prefix: str):
+        self.prefix = prefix
+        self.counts = dict.fromkeys(EMPTY_PROVIDERS_KEYS, 0)
+        self.inert = False
+
+    def read(self, db, media_id) -> dict:
+        """The title's row: EMPTY_READ_COLUMNS in ONE request, or rt_score alone
+        once the server is known to lack the column. A missing column (PGRST204
+        or 42703) is said once, and this title is read again with rt_score alone,
+        so it never costs the title its other writes; any other failure raises,
+        as the rt_score read always did. The widened read is a plain execute()
+        on the primary key, not maybe_single(): postgrest-py's maybe_single()
+        swallows the server's error and raises its own "Missing response" (code
+        204), which would hide the 42703."""
+        if not self.inert:
+            try:
+                rows = db.client.table("media").select(EMPTY_READ_COLUMNS).eq("id", media_id).execute().data or []
+                return rows[0] if rows else {}
+            except Exception as exc:
+                if not is_missing_column(exc):
+                    raise
+                self.inert = True
+                print(f"[{self.prefix}] WARNING: the server has no public.media.providers_empty_since — apply "
+                      f"{EMPTY_MIGRATION}; the 14-day rule is off for this run, which reads rt_score alone and "
+                      f"keeps every title's platforms")
+        return db.client.table("media").select("rt_score").eq("id", media_id).maybe_single().execute().data or {}
+
+    def apply(self, db, media_id, row: dict, *, detail, has_providers: bool, now: datetime,
+              media_update: dict, who: str) -> str:
+        """
+        Apply the rule to one title, from *row* (read()'s) and the site's
+        *detail* and *has_providers*, into *media_update*, the update the site
+        sends next: "mark" sets providers_empty_since to *now*, "clear" sets it
+        to None, "expire" deletes the title's rows (expire_streaming_providers,
+        which raises on failure: the site's except makes it the title's error,
+        and the update, with the stamp, is never sent) and then sets
+        is_streamable_now False, keeping the mark; "wait", "capped", "none" and
+        "missing" write nothing about providers. An expired title gets a line of
+        its own, naming *who* (the title and media_type/tmdb_id), the rows
+        deleted and its mark's date: the Actions log is the only record of what
+        was deleted. Counted as decided; an expiry once its delete lands.
+        Returns the note for Step 10's per-title line when no name was kept.
+        """
+        if self.inert:
+            return "kept existing data"
+        empty_since = _aware_stamp(row.get("providers_empty_since"))
+        action = empty_providers_action(
+            payload_ok=providers_payload_ok(detail), has_providers=has_providers,
+            has_rows=bool(row.get("has_flatrate") or row.get("has_rent_buy")),
+            empty_since=empty_since, now=now, expired_this_run=self.counts["expired"])
+        if action == "mark":
+            media_update["providers_empty_since"] = now.isoformat()
+        elif action == "clear":
+            media_update["providers_empty_since"] = None
+        elif action == "expire":
+            deleted = db.expire_streaming_providers(media_id)
+            print(f"[{self.prefix}] EXPIRED {who}: deleted {deleted} streaming_availability row(s); "
+                  f"TMDb has listed no platform since {empty_since.date().isoformat()}")
+            media_update["is_streamable_now"] = False
+        if action in _EMPTY_COUNTED:
+            self.counts[_EMPTY_COUNTED[action]] += 1
+        if action == "wait":
+            return f"waiting (day {(now - empty_since).days} of {PROVIDERS_EMPTY_GRACE_DAYS})"
+        return _EMPTY_NOTES[action]
+
+    def line(self) -> str:
+        """The run's EMPTY_PROVIDERS line, printed after DROPPED_PROVIDERS."""
+        counts = " ".join(f"{key}={self.counts[key]}" for key in EMPTY_PROVIDERS_KEYS)
+        return f"[{self.prefix}] EMPTY_PROVIDERS {counts}"
+
+
 def _rpc_int(data) -> int:
     """The integer a scalar RPC answers (postgrest hands it back as `data`)."""
     return int(data) if isinstance(data, (int, float)) else 0
@@ -689,6 +858,17 @@ class SupabaseClient:
                 print(f"[Supabase] Error removing stale streaming rows for media_id={media_id}: {exc}")
 
         self.upsert_streaming_availability(media_id=media_id, providers=providers)
+
+    def expire_streaming_providers(self, media_id) -> int:
+        """
+        ONE delete of *media_id*'s streaming_availability rows (B5.16: a title
+        TMDb has listed no platform for since PROVIDERS_EMPTY_GRACE_DAYS ago).
+        Returns how many rows went. It raises on failure and never swallows it:
+        the caller makes it the title's error. Nothing else is ever deleted:
+        never a media row, never another title's rows.
+        """
+        response = self.client.table("streaming_availability").delete().eq("media_id", media_id).execute()
+        return len(response.data or [])
 
     def update_streaming_last_checked(self, media_id: int) -> None:
         """Stamp streaming_last_checked = now() on the media row."""

@@ -79,7 +79,7 @@ from .tmdb import TmdbClient, has_translations, regional_append
 from .supabase_client import (SupabaseClient, compute_popularity_score, ALLOWED_PROVIDERS, regional_failure,
                               translation_failure, write_regional_info, write_title_translations,
                               count_dropped_providers, dropped_providers_line, country_failure,
-                              write_title_countries)
+                              write_title_countries, EmptyProviders)
 from .filters import DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, build_bare_media_record, door_admits_on_providers, door_verdict
 
 DEFAULT_WINDOW_HOURS = 24
@@ -376,6 +376,10 @@ def main() -> None:
     # B5.15: the title's countries, top-level fields of the same answer —
     # best-effort, counted on the COUNTRIES line after the SUMMARY.
     country          = {"country_rows": 0, "country_errors": 0}
+    # B5.16: a title TMDb has listed no platform for since 14 days ago loses its
+    # rows (supabase_client.EmptyProviders, shared with the nightly's Step 10);
+    # its counts go on the EMPTY_PROVIDERS line after the SUMMARY.
+    empty_providers  = EmptyProviders("CHANGES")
 
     for tmdb_id, media_type in existing_candidates:
         entry = existing_map[tmdb_id]
@@ -440,8 +444,9 @@ def main() -> None:
             release_date = detail.get("release_date") or detail.get("first_air_date")
 
             # rt_score isn't in the TMDB payload — everything else fed to
-            # compute_popularity_score comes fresh from *detail*.
-            row = db.client.table("media").select("rt_score").eq("id", media_id).maybe_single().execute().data or {}
+            # compute_popularity_score comes fresh from *detail*. Since B5.16
+            # the same ONE read brings what the 14-day rule needs.
+            row = empty_providers.read(db, media_id)
             rt_score = row.get("rt_score")
 
             popularity_score = compute_popularity_score(
@@ -480,6 +485,12 @@ def main() -> None:
             if genres:
                 media_update["genres"] = genres
                 media_update["is_documentary"] = is_documentary
+            # B5.16: the mark, its clearing, or the expiry (its delete first, and
+            # its own line; a delete that raises is this title's error below: no
+            # update, no stamp).
+            empty_providers.apply(db, media_id, row, detail=detail, has_providers=has_providers, now=now,
+                                  media_update=media_update,
+                                  who=f"{detail.get('title') or detail.get('name') or '?'} ({media_type}/{tmdb_id})")
 
             db.client.table("media").update(media_update).eq("id", media_id).execute()
             # A genuine provider re-check just happened, so stamp the
@@ -555,6 +566,10 @@ def main() -> None:
     print(f"[CHANGES] ENTRANCE_PROVIDERS recorded={entrance_recorded} with_platforms={entrance_with_platforms} "
           f"errors={entrance_errors}")
     print(dropped_providers_line("CHANGES", dropped_providers))
+    # B5.16: the 14-day rule's counts, on a line of their own for the same
+    # reason. payload_missing should be near 0: a high count means TMDb is not
+    # answering watch/providers as {"results": {...}} and the rule is inert.
+    print(empty_providers.line())
     # B5.15: the refresh's countries, on a line of their own for the same reason.
     print(f"[CHANGES] COUNTRIES country_rows={country['country_rows']} country_errors={country['country_errors']}")
 

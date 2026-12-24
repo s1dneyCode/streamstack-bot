@@ -19,7 +19,7 @@ In production this file is invoked by the GitHub Actions nightly workflow
 import os
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 
 import requests
 
@@ -28,7 +28,7 @@ from .omdb import OmdbClient
 from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_RELEASE_STATUSES, ALLOWED_PROVIDERS,
                               regional_failure, translation_failure, write_regional_info,
                               write_title_translations, count_dropped_providers, dropped_providers_line,
-                              country_failure, write_title_countries)
+                              country_failure, write_title_countries, EmptyProviders)
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
@@ -479,6 +479,11 @@ def main() -> None:
     step10_missing  = 0
     step10_errors   = 0
     missing_tmdb_ids: set[int] = set()
+    # B5.16: a title TMDb has listed no platform for since 14 days ago loses its
+    # rows (supabase_client.EmptyProviders, shared with sync_changes' refresh);
+    # its counts go on the EMPTY_PROVIDERS line after the SUMMARY.
+    empty_providers = EmptyProviders("BOT")
+    now = datetime.now(timezone.utc)
     for item in reverify_list:
         media_id   = item["id"]
         tmdb_id    = item["tmdb_id"]
@@ -536,8 +541,10 @@ def main() -> None:
 
             # rt_score isn't in the TMDB payload — still read fresh from
             # the DB row, everything else below comes straight from detail
-            # instead of a stale re-read.
-            row = db.client.table("media").select("rt_score").eq("id", media_id).maybe_single().execute().data or {}
+            # instead of a stale re-read. Since B5.16 the same ONE read brings
+            # what the 14-day rule needs (has_flatrate, has_rent_buy,
+            # providers_empty_since).
+            row = empty_providers.read(db, media_id)
             rt_score = row.get("rt_score")
 
             popularity_score = compute_popularity_score(
@@ -564,6 +571,11 @@ def main() -> None:
                 media_update["vote_count"] = vote_count
             if runtime is not None:
                 media_update["runtime"] = runtime
+            # B5.16: the mark, its clearing, or the expiry (its delete first; a
+            # delete that raises is this title's error below: no update, no stamp).
+            empty_note = empty_providers.apply(db, media_id, row, detail=detail, has_providers=has_providers,
+                                               now=now, media_update=media_update,
+                                               who=f"{title} ({media_type}/{tmdb_id})")
 
             db.client.table("media").update(media_update).eq("id", media_id).execute()
             db.update_streaming_last_checked(media_id)
@@ -571,7 +583,7 @@ def main() -> None:
 
             print(
                 f"[BOT] Re-verified {title}: "
-                f"{providers if has_providers else '(no provider results — kept existing data)'} "
+                f"{providers if has_providers else f'(no provider results — {empty_note})'} "
                 f"| popularity={popularity} → score={popularity_score}"
             )
         except Exception as exc:
@@ -1015,6 +1027,10 @@ def main() -> None:
     )
     # B5.14: on a line of its own, so that the SUMMARY keeps its keys.
     print(dropped_providers_line("BOT", dropped_providers))
+    # B5.16: the 14-day rule's counts, on a line of their own for the same
+    # reason. payload_missing should be near 0: a high count means TMDb is not
+    # answering watch/providers as {"results": {...}} and the rule is inert.
+    print(empty_providers.line())
     # B5.15: the countries' counts, on a line of their own for the same reason.
     print(f"[BOT] COUNTRIES country_rows={country['country_rows']} country_errors={country['country_errors']}")
 
