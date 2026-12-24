@@ -647,6 +647,10 @@ class EmptyProviders:
         deleted and its mark's date: the Actions log is the only record of what
         was deleted. Counted as decided; an expiry once its delete lands.
         Returns the note for Step 10's per-title line when no name was kept.
+        The one "none" that writes, since B5.16 · 3: a valid answer that keeps
+        no name for a marked title with nothing stored sets is_streamable_now
+        False and nothing else, so an expiry whose delete landed and whose
+        update failed is corrected by the title's next check.
         """
         if self.inert:
             return "kept existing data"
@@ -663,6 +667,9 @@ class EmptyProviders:
             deleted = db.expire_streaming_providers(media_id)
             print(f"[{self.prefix}] EXPIRED {who}: deleted {deleted} streaming_availability row(s); "
                   f"TMDb has listed no platform since {empty_since.date().isoformat()}")
+            media_update["is_streamable_now"] = False
+        elif action == "none" and not has_providers and empty_since is not None:
+            # No rows, yet marked: the flag goes with the rows (no delete, no request, the mark stays).
             media_update["is_streamable_now"] = False
         if action in _EMPTY_COUNTED:
             self.counts[_EMPTY_COUNTED[action]] += 1

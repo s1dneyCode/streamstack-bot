@@ -347,6 +347,42 @@ class BothSitesTest(unittest.TestCase):
                 if prefix == "BOT":
                     self.assertIn("(no provider results — kept existing data)", _note(out, "Fight Club"))
 
+    def test_e9_a_marked_title_with_nothing_stored_is_never_left_streamable(self):
+        # B5.16 · 3: an expiry whose delete landed and whose update failed leaves a marked title with no
+        # rows; its next valid empty answer ("none": nothing stored) writes is_streamable_now False.
+        movie_without_key = {k: v for k, v in OLD_MOVIE.items() if k != "watch/providers"}
+        for site, prefix, run in (("Step 10", "BOT", _nightly), ("the refresh", "CHANGES", _changes)):
+            with self.subTest(site=site):
+                db = _EDb(reverify=REVERIFY, catalog=CATALOG,
+                          media=[_media("uuid-550", flatrate=False, since=_ago(20)),
+                                 _media("uuid-1399", flatrate=False)])        # nothing stored, no mark
+                out = run(db, {"/movie/550": OLD_MOVIE, "/tv/1399": OLD_SHOW})
+
+                (update,) = db.media_updates("uuid-550")
+                self.assertIs(update.get("is_streamable_now"), False)
+                self.assertNotIn("providers_empty_since", update)              # the mark stays
+                self.assertEqual(db.deletes, [])
+                self.assertIn(("last_checked", "uuid-550"), db.calls)
+                self.assertEqual(_empty_line(out, prefix), _counts())          # nothing counted
+                if prefix == "BOT":
+                    self.assertIn("(no provider results — nothing stored)", _note(out, "Fight Club"))
+                # Control: nothing stored and no mark, untouched as before.
+                (show,) = db.media_updates("uuid-1399")
+                self.assertNotIn("is_streamable_now", show)
+                self.assertIn("tmdb_score", show)                              # positive control: the site's update
+
+                # Control: marked, nothing stored, an answer that is not about providers (the key absent).
+                db = _EDb(reverify=REVERIFY[:1], catalog=CATALOG,
+                          media=[_media("uuid-550", flatrate=False, since=_ago(20))])
+                out = run(db, {"/movie/550": movie_without_key})
+
+                (update,) = db.media_updates("uuid-550")
+                self.assertNotIn("is_streamable_now", update)
+                self.assertNotIn("providers_empty_since", update)
+                self.assertIn("tmdb_score", update)
+                self.assertEqual(db.deletes, [])
+                self.assertEqual(_empty_line(out, prefix), _counts(payload_missing=1))
+
 
 if __name__ == "__main__":
     unittest.main()
