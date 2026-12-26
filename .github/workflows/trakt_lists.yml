@@ -5,7 +5,10 @@
 # of titles on none of the other three lists decayed, and what the lists say
 # remembered in public.trakt_title_signals
 # (Claude's migration trakt_memoria_20261226_migracion.sql; without it, one
-# line naming it and the run goes on). Until B5.18 Phase A ran inside Trakt
+# line naming it and the run goes on). Since B5.19 the run then lets in, as
+# bare rows, the anticipated titles the catalogue lacks that have 1,000 Trakt
+# lists or more and that the door admits (filters.door_admits_awaited): one
+# TMDB detail call each, at most 40 a run. Until B5.18 Phase A ran inside Trakt
 # Sync once a day, and its 02:17 UTC schedule really started between 07:59 and
 # 09:07 UTC from 17 to 25/12.
 # Hourly at :11, off the top of the hour that GitHub delays. GitHub fires an
@@ -15,10 +18,15 @@
 # trakt_synced_at among tv rows that carry a list signal) are younger than that
 # says so in one line and ends, exit 0, with no Trakt request: 3 or 4 real runs
 # a day. A run by hand passes 0 and always runs. About 24 Trakt list calls a
-# run, seconds of work: the 20 minutes hold one request's two Retry-After at
-# 300 s, plus the setup.
+# run, and at most 40 TMDB detail calls, seconds of work: the 20 minutes hold
+# one Trakt request's two Retry-After at 300 s, plus the setup. They do not
+# hold a TMDB outage on top (a detail call's worst is three 15 s timeouts, or
+# two Retry-After at 300 s): the awaited step has no time budget of its own,
+# but it runs after the lists are saved, and a run cut there loses only its
+# SUMMARY and AWAITED lines; the next run asks the same titles again.
 # The related-titles drain (Phase B) stays in trakt_sync.yml, daily. The job's
-# only secrets are the three Trakt Sync uses, on the step that runs the script.
+# only secrets are the three Trakt Sync uses and, since B5.19, TMDB_API_KEY
+# (the awaited titles' detail call), on the step that runs the script.
 # tests/test_workflow_trakt_lists.py pins this file; change it in the same commit.
 name: Trakt Lists
 
@@ -48,6 +56,7 @@ jobs:
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TRAKT_PHASES: lists
           TRAKT_LISTS_MIN_AGE_HOURS: ${{ github.event_name == 'schedule' && '5' || '0' }}
         run: python -m bot.sync_trakt

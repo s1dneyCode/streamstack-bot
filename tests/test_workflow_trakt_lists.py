@@ -7,8 +7,9 @@ days (Posters HD, 20 to 25/12), so this one is hourly at :11 and the script
 decides: on the schedule, TRAKT_LISTS_MIN_AGE_HOURS 5 makes it do nothing while
 the lists are younger than that; a run by hand passes 0 and always runs.
 TRAKT_PHASES lists runs Phase A alone. One run at a time, a 20-minute job,
-Python 3.11, unbuffered; the three secrets Trakt Sync already uses, by
-reference, on the step that runs the script and nowhere else.
+Python 3.11, unbuffered; the three secrets Trakt Sync already uses, and since
+B5.19 TMDB_API_KEY (the awaited titles' detail call), by reference, on the
+step that runs the script and nowhere else.
 
 The pins are exact, posters_hd's style: the workflow is the whole of what the
 job is handed, so an extra secret, an extra step or input, or a commented-out
@@ -27,7 +28,7 @@ from tests.test_workflow_posters_hd import active_crons, secrets_named, step_env
 
 WORKFLOW = pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows" / "trakt_lists.yml"
 RUN_LINE = "python -m bot.sync_trakt"
-SECRETS = ["SUPABASE_KEY", "SUPABASE_URL", "TRAKT_CLIENT_ID"]
+SECRETS = ["SUPABASE_KEY", "SUPABASE_URL", "TMDB_API_KEY", "TRAKT_CLIENT_ID"]
 
 
 def _text() -> str:
@@ -58,12 +59,12 @@ class TraktListsWorkflowTest(unittest.TestCase):
         with_push = "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x:\nconcurrency:\n"
         self.assertEqual(_triggers("name: x\n" + with_push), ["push", "workflow_dispatch"])
 
-    def test_the_exact_env_with_the_three_secrets_on_the_scripts_step_only(self):
+    def test_the_exact_env_with_its_four_secrets_on_the_scripts_step_only(self):
         self.assertEqual(secrets_named(self.text), SECRETS)
         self.assertEqual(secrets_named(self.run_step), SECRETS)
         self.assertEqual(self.text.count("secrets."), self.run_step.count("secrets."))
         self.assertEqual(sorted(step_env(self.run_step)),
-                         ["PYTHONUNBUFFERED", "SUPABASE_KEY", "SUPABASE_URL", "TRAKT_CLIENT_ID",
+                         ["PYTHONUNBUFFERED", "SUPABASE_KEY", "SUPABASE_URL", "TMDB_API_KEY", "TRAKT_CLIENT_ID",
                           "TRAKT_LISTS_MIN_AGE_HOURS", "TRAKT_PHASES"])
         for line in ("PYTHONUNBUFFERED: '1'",
                      "TRAKT_PHASES: lists",

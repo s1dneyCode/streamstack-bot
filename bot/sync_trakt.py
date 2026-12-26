@@ -11,7 +11,8 @@ anything else exits 1 before any client is built, and the phase a run does not
 do counts zero in its SUMMARY. Writes trakt_watchers_week, trakt_trending_rank,
 trakt_anticipated_score, trakt_rating, trakt_vote_count, trakt_synced_at,
 trakt_related_synced_at, public.media_related and, through
-trakt_remember_signals, public.trakt_title_signals.
+trakt_remember_signals, public.trakt_title_signals; since B5.19 also a bare
+row in public.media for each awaited title it lets in (below).
 
 The app reads what this writes. Home's Trending This Week rail and its hero
 banner order by trakt_watchers_week (get_trending_this_week);
@@ -31,15 +32,42 @@ Two phases:
   update_trakt_list_signals(). A title's Trakt id/media_type is trusted
   against OUR OWN catalog's media_type for that tmdb_id before writing —
   TMDB's movie and tv id spaces are independent, so a numeric collision is
-  possible; a mismatch is skipped and counted, never written to the wrong
-  row. Once both media_types are done, decay_trakt_heat() nulls the three
+  possible; a mismatch is skipped, counted and, since B5.19, named in one
+  line (type/number, Trakt's title, our row's type), never written to the
+  wrong row. Once both media_types are done, decay_trakt_heat() nulls the three
   list-membership columns (not trakt_rating/trakt_vote_count) on any row
   that didn't get refreshed this run — i.e. it is on none of these three
   lists (the daily list, below, refreshes no row) —
   through the server's trakt_decay_heat (migration 20261025160000), 200
   rows a call while a call returns 200, at most 50 calls. Anticipated
   tmdb_ids we don't have in the catalog are expected (mostly unreleased
-  titles) and only logged, never inserted.
+  titles) and logged; since B5.19 the awaited ones may come in (next
+  paragraph).
+
+  The awaited titles (B5.19). After Phase A — its memory and its decay
+  done — and never with TRAKT_PHASES=related, main takes the anticipated
+  titles Phase A found missing from the catalogue (it keeps each one's
+  tmdb_id, media_type, Trakt title and collected fields) with
+  DOOR_AWAITED_MIN_TRAKT_LISTS lists or more (1,000, get_coming_soon's own
+  cut), and prints first how many are missing and how many reach the cut.
+  The catalogue's door lets a future title in on popularity alone and cannot
+  see Trakt, so F.A.S.T., Shiver and Haikyu!! (2027) were missing from Coming
+  Soon. For each: one TMDB detail call, filters.door_admits_awaited (the
+  door's rejections hold — poster, language, adult, spam — and the date must
+  be after today), then a bare row (build_bare_media_record) carrying its
+  Trakt fields and trakt_synced_at in the same insert, through
+  insert_media_if_new: upsert_media's payload with ignore_duplicates, which
+  never updates a row, because get_catalog_tmdb_index prints and swallows a
+  failed chunk and a title we have can look missing. More than
+  AWAITED_MAX_PER_RUN (40) at the cut: one WARNING line, none asked. One line
+  per title asked ("added" or why not); a failed title is its line and a
+  count, and the run goes on, but TMDB's 401 rule ends it (the lists are
+  saved by then). TMDB_API_KEY is optional: without it, one line and nothing
+  asked; the TmdbClient is built only when there is something to ask. No
+  providers (the nightly's Step 10 asks them for a future title never
+  checked), no memory call (the next run finds the title in the catalogue).
+  After the SUMMARY, which does not change: [TRAKT SYNC] AWAITED missing=N
+  asked=N added=N refused=N errors=N.
 
   Since B5.18 Phase A also remembers. Each media_type asks a fourth list,
   the daily most-watched (top TRAKT_TOP_N too), and keeps by tmdb_id only
@@ -92,7 +120,9 @@ write partial/empty signals for weeks; a missing server function fails
 fast too, naming its migration. The deliberate exceptions: since B5.18, the
 daily most-watched list, treated as empty when it fails, and
 trakt_remember_signals, whose failure — a missing function included — is
-one line while the run goes on; Phase A's decay
+one line while the run goes on; since B5.19, each awaited title's TMDB call
+or insert, a failure its line and a count (TMDB's 401 still ends the run);
+Phase A's decay
 logs any other error and lets Phase B run; Phase B's per-title loop catches
 and counts — one show's /related lookup failing shouldn't abort a
 5,000-title drain; and a queue slice that fails for good stops the drain
@@ -111,6 +141,9 @@ import requests
 
 from .trakt import DEFAULT_WINDOW_CALLS, DEFAULT_WINDOW_SECONDS, TraktClient, redact_query
 from .supabase_client import TRAKT_MEMORY_MIGRATION, SupabaseClient, is_missing_function
+from .tmdb import TmdbClient
+from .filters import (ALLOWED_LANGUAGES, DOOR_AWAITED_MIN_TRAKT_LISTS, DOOR_REJECT, build_bare_media_record,
+                      door_admits_awaited, door_verdict)
 
 DEFAULT_TRAKT_TOP_N = 300
 DEFAULT_TRAKT_RELATED_BATCH = 5000  # what trakt_sync.yml passes (3000 until B5.4); asked in RELATED_SLICE asks (the server caps one at 10,000)
@@ -143,6 +176,11 @@ DEFAULT_TRAKT_PHASES = "both"
 # With "lists" only: above 0, a run whose lists are younger than this many
 # hours does nothing (trakt_lists.yml passes 5 on its schedule, 0 by hand).
 DEFAULT_TRAKT_LISTS_MIN_AGE_HOURS = 0
+# The awaited titles (B5.19): more than this many missing anticipated titles
+# at the cut in one run is one WARNING line and none is asked or inserted —
+# get_catalog_tmdb_index swallows a failed chunk (200 ids), so a burst of
+# "missing" titles says more about that read than about Trakt.
+AWAITED_MAX_PER_RUN = 40
 
 _TITLE_KEY = {"movie": "movie", "tv": "show"}
 
@@ -235,6 +273,9 @@ def _phase_a_stats() -> dict:
         "updated": 0,
         "type_mismatches": 0,
         "unmatched_anticipated_ids": [],
+        # Beside the ids (B5.19), what each of those titles is: tmdb_id,
+        # media_type, Trakt's title and the fields Phase A collected for it.
+        "unmatched_anticipated": [],
         "api_calls": 0,
         "remembered": 0,
     }
@@ -265,6 +306,9 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
         # anticipated, watchers_day, and a show's network and first_aired —
         # only the keys with a value.
         memory_by_tmdb_id: dict[int, dict] = {}
+        # Trakt's title for each tmdb_id of the three lists (B5.19): the
+        # awaited titles and the type-mismatch lines name it.
+        trakt_titles: dict[int, str | None] = {}
 
         def accumulate(tmdb_id: int, **fields) -> None:
             existing = signals_by_tmdb_id.setdefault(tmdb_id, {})
@@ -286,6 +330,7 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
             tmdb_id = (title.get("ids") or {}).get("tmdb")
             if tmdb_id is None:
                 continue
+            trakt_titles.setdefault(tmdb_id, title.get("title"))
             accumulate(
                 tmdb_id,
                 trakt_watchers_week=item.get("watcher_count"),
@@ -304,6 +349,7 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
             tmdb_id = (title.get("ids") or {}).get("tmdb")
             if tmdb_id is None:
                 continue
+            trakt_titles.setdefault(tmdb_id, title.get("title"))
             accumulate(tmdb_id, trakt_trending_rank=rank)
         print(f"[TRAKT SYNC]   trending: {len(trending)} item(s), {calls} call(s).")
 
@@ -317,6 +363,7 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
             if tmdb_id is None:
                 continue
             anticipated_tmdb_ids.add(tmdb_id)
+            trakt_titles.setdefault(tmdb_id, title.get("title"))
             accumulate(
                 tmdb_id,
                 trakt_anticipated_score=item.get("list_count"),
@@ -361,8 +408,14 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
             if entry is None:
                 if tmdb_id in anticipated_tmdb_ids:
                     stats["unmatched_anticipated_ids"].append(tmdb_id)
+                    stats["unmatched_anticipated"].append({
+                        "tmdb_id": tmdb_id, "media_type": media_type,
+                        "title": trakt_titles.get(tmdb_id), "fields": dict(fields),
+                    })
                 continue
             if entry["media_type"] != media_type:
+                print(f"[TRAKT SYNC]   type mismatch: {media_type}/{tmdb_id} «{trakt_titles.get(tmdb_id)}» on Trakt — "
+                      f"our row with that number is a {entry['media_type']}; skipped.")
                 # Same tmdb_id, different media_type already in our catalog —
                 # TMDB's movie/tv id spaces are independent, so this can
                 # genuinely happen. Refuse to write a movie's signals onto a
@@ -630,6 +683,115 @@ def _lists_are_fresh(db: SupabaseClient, now: datetime, min_age_hours: float) ->
     return False
 
 
+def _awaited_stats() -> dict:
+    """The awaited titles' counters at zero (B5.19) — also what the AWAITED
+    line reads when a run does not do Phase A (TRAKT_PHASES=related)."""
+    return {"missing": 0, "asked": 0, "added": 0, "refused": 0, "errors": 0}
+
+
+def _list_count(title: dict) -> int | float:
+    """The anticipated title's Trakt list_count, as Phase A collected it."""
+    value = title["fields"].get("trakt_anticipated_score")
+    return value if isinstance(value, (int, float)) else 0
+
+
+def _why_not_awaited(detail: dict, today) -> str:
+    """Why filters.door_admits_awaited said no to *detail*, for its line —
+    read in the door's order; the decision is door_admits_awaited's."""
+    if not detail.get("poster_path"):
+        return "no poster"
+    language = detail.get("original_language")
+    if language not in ALLOWED_LANGUAGES:
+        return f"language {language!r} not accepted"
+    if detail.get("adult"):
+        return "adult"
+    if door_verdict(detail, today=today) == DOOR_REJECT:
+        return "the door's spam rule"
+    raw = detail.get("release_date") or detail.get("first_air_date")
+    if not raw:
+        return "no date"
+    return f"date {raw} is not after today ({today.isoformat()})"
+
+
+def _add_awaited(db: SupabaseClient, missing: list[dict], run_start_iso: str, today, clock=None) -> dict:
+    """The awaited titles (B5.19), after Phase A: of the anticipated titles
+    Phase A found missing from the catalogue (*missing*, both types), the
+    ones with DOOR_AWAITED_MIN_TRAKT_LISTS lists or more get one TMDB detail
+    call each and, when filters.door_admits_awaited admits the detail, a
+    bare row carrying their Trakt fields and trakt_synced_at in the same
+    insert — through insert_media_if_new, which never updates a row (a
+    failed catalogue chunk can make a title we have look missing). No
+    providers (the nightly's Step 10 asks them for a future title never
+    checked) and no memory call (the next run finds it in the catalogue).
+
+    More than AWAITED_MAX_PER_RUN at the cut: one WARNING line, none asked.
+    Without TMDB_API_KEY: one line, none asked. The TmdbClient is built only
+    when there is something to ask. One line per title asked; a failed title
+    is its line and a count, and the run goes on — but TMDB's 401 rule ends
+    the run (the lists are saved by then)."""
+    stats = _awaited_stats()
+    stats["missing"] = len(missing)
+    over = [title for title in missing if _list_count(title) >= DOOR_AWAITED_MIN_TRAKT_LISTS]
+    print(f"\n[TRAKT SYNC] Awaited: {len(missing)} anticipated title(s) not in the catalogue, "
+          f"{len(over)} with {DOOR_AWAITED_MIN_TRAKT_LISTS:,} lists or more.")
+    if not over:
+        return stats
+    if len(over) > AWAITED_MAX_PER_RUN:
+        print(f"[TRAKT SYNC] WARNING: {len(over)} awaited title(s) reach {DOOR_AWAITED_MIN_TRAKT_LISTS:,} lists, "
+              f"more than {AWAITED_MAX_PER_RUN} in one run — none is asked or inserted (a catalogue lookup "
+              "that failed can make titles we have look missing).")
+        return stats
+    api_key = os.environ.get("TMDB_API_KEY")
+    if not api_key:
+        print(f"[TRAKT SYNC] Awaited: TMDB_API_KEY is not set — none of the {len(over)} is asked this run.")
+        return stats
+
+    tmdb = TmdbClient(api_key=api_key, clock=clock)
+    for title in over:
+        media_type, tmdb_id = title["media_type"], title["tmdb_id"]
+        head = f"[TRAKT SYNC]   {media_type}/{tmdb_id} «{title['title']}» {_list_count(title):,} lists —"
+        stats["asked"] += 1
+        try:
+            detail = tmdb._get(f"/{media_type}/{tmdb_id}", quiet_statuses=frozenset({404}))
+        except Exception as exc:   # a 401 is SystemExit: TMDB's rule ends the run
+            stats["errors"] += 1
+            print(f"{head} failed: {redact_query(str(exc))}")
+            continue
+        try:
+            if not door_admits_awaited(detail, _list_count(title), today=today):
+                stats["refused"] += 1
+                print(f"{head} refused: {_why_not_awaited(detail, today)}")
+                continue
+            record = build_bare_media_record(
+                tmdb_id=tmdb_id,
+                media_type=media_type,
+                title=detail.get("title") or detail.get("name"),
+                overview=detail.get("overview"),
+                poster_path=detail.get("poster_path"),
+                release_date=detail.get("release_date") or detail.get("first_air_date"),
+                original_language=detail.get("original_language"),
+                vote_average=detail.get("vote_average"),
+                vote_count=detail.get("vote_count"),
+                popularity=detail.get("popularity"),
+                genres=[g["name"] for g in detail.get("genres", []) if g.get("name")],
+                imdb_id=detail.get("imdb_id"),
+                status=detail.get("status"),
+            )
+            media_id = db.insert_media_if_new({**record, **title["fields"], "trakt_synced_at": run_start_iso})
+        except Exception as exc:
+            stats["errors"] += 1
+            message = " ".join(redact_query(str(getattr(exc, "message", None) or exc)).split())[:300]
+            print(f"{head} failed: {type(exc).__name__}: {message}")
+            continue
+        if media_id is None:
+            stats["refused"] += 1
+            print(f"{head} refused: already there (tmdb_id {tmdb_id} is in public.media)")
+        else:
+            stats["added"] += 1
+            print(f"{head} added (media_id={media_id})")
+    return stats
+
+
 def main(clock=None) -> None:
     """*clock* returns the current instant (aware UTC) — the run's start, the
     time budget's checks and the client's pause all read it; injected by
@@ -689,6 +851,10 @@ def main(clock=None) -> None:
 
     # The phase this run does not do counts zero in the SUMMARY.
     phase_a = _run_phase_a(trakt, db, run_start_iso, top_n) if phases != "related" else _phase_a_stats()
+    # B5.19: the awaited titles, after Phase A (its memory and its decay) —
+    # never with "related". Read with .get, as remembered is below.
+    awaited = (_add_awaited(db, phase_a.get("unmatched_anticipated", []), run_start_iso, now.date(), clock)
+               if phases != "related" else _awaited_stats())
     phase_b = (_run_phase_b(trakt, db, run_start_iso, related_batch,
                             deadline=deadline, clock=clock, budget_min=budget_min)
                if phases != "lists" else _phase_b_stats())
@@ -708,6 +874,7 @@ def main(clock=None) -> None:
         f"remembered={phase_a.get('remembered', 0)} "
         f"unmatched_anticipated_sample={sample}"
     )
+    print("[TRAKT SYNC] AWAITED " + " ".join(f"{key}={awaited[key]}" for key in _awaited_stats()))
     if phase_b.get("stuck_at") or phase_b.get("queue_failed"):
         sys.exit(1)  # Phase B said why, above: the run is red, on purpose
 

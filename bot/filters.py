@@ -1,7 +1,7 @@
 """
 Shared title-quality filtering and bare-insert-building pieces used across
 ingestion entry points (bulk_import.py, main.py, sync_changes.py,
-coverage_sweep.py).
+coverage_sweep.py, and since B5.19 sync_trakt.py's awaited titles).
 """
 
 import re
@@ -196,6 +196,32 @@ def passes_catalogue_door(item: dict, providers, today: date | None = None) -> b
     return verdict == DOOR_ADMIT
 
 
+# THE AWAITED TITLES (B5.19). The door lets a future title in on popularity
+# DOOR_AWAITED_MIN_POPULARITY or more and cannot see Trakt: F.A.S.T., Shiver
+# and Haikyu!!, open in 2027 and on Trakt's anticipated lists, were missing
+# from Coming Soon (26/12). The server's own floor, media_deserves_catalogue,
+# already accepts a future date with Trakt anticipation. sync_trakt.py asks
+# this for an anticipated title the catalogue lacks; door_verdict does not
+# change. The cut is get_coming_soon's own (trakt_anticipated_score >= 1000).
+DOOR_AWAITED_MIN_TRAKT_LISTS = 1000
+
+
+def door_admits_awaited(item: dict, list_count, today: date | None = None) -> bool:
+    """True only when *list_count* (Trakt's list_count for the title) reaches
+    DOOR_AWAITED_MIN_TRAKT_LISTS, door_verdict(item) is not DOOR_REJECT (so
+    the poster, language, adult and spam rules hold as they are), and the
+    release or first air date is after today. *item* is a /movie|tv detail
+    payload; *today* defaults to date.today(), read at each call."""
+    if today is None:
+        today = date.today()
+    if not isinstance(list_count, (int, float)) or list_count < DOOR_AWAITED_MIN_TRAKT_LISTS:
+        return False
+    if door_verdict(item, today=today) == DOOR_REJECT:
+        return False
+    released = _door_release_date(item)
+    return released is not None and released > today
+
+
 def build_bare_media_record(
     tmdb_id: int,
     media_type: str,
@@ -222,7 +248,9 @@ def build_bare_media_record(
     Shared by sync_changes.py (fields extracted from a /movie|tv detail
     payload) and coverage_sweep.py (fields extracted from a /discover list
     item, genres resolved via a genre_id → name map since discover items
-    only carry genre_ids) so the two bare-insert shapes can't drift apart.
+    only carry genre_ids) so the two bare-insert shapes can't drift apart;
+    since B5.19 sync_trakt.py's awaited titles too (from a detail payload,
+    with their Trakt fields added to the same insert).
     """
     return {
         "tmdb_id":           tmdb_id,

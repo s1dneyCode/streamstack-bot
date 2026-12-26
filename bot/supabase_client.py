@@ -23,7 +23,9 @@ Expected schema (create once in the Supabase dashboard / migrations):
         is_in_theatres  boolean       -- set True/False daily by daily_verify.py from TMDb's
                                       -- US now-playing list; the nightly's Step 9 and the
                                       -- bare inserts (bulk_import, sync_changes,
-                                      -- coverage_sweep) insert new titles with False;
+                                      -- coverage_sweep, and since B5.19 sync_trakt's
+                                      -- awaited titles through insert_media_if_new)
+                                      -- insert new titles with False;
                                       -- backfill_states.py writes False to every row unless
                                       -- run with --skip-theatres; never written by the
                                       -- enrichment (since B3.1). Used to say "always
@@ -706,6 +708,37 @@ def _rpc_int(data) -> int:
     return int(data) if isinstance(data, (int, float)) else 0
 
 
+def _media_payload(media_dict: dict) -> dict:
+    """The row upsert_media sends for *media_dict*, and insert_media_if_new
+    too (B5.19): one helper, so the two writes cannot drift apart."""
+    popularity   = media_dict.get("popularity", 0.0) or 0.0
+    tmdb_score   = media_dict.get("tmdb_score", 0) or 0
+    rt_score     = media_dict.get("rt_score")
+    vote_count   = media_dict.get("vote_count")
+    status       = media_dict.get("status")
+    if status in _PRE_RELEASE_STATUSES:
+        rt_score = None
+    popularity_score = compute_popularity_score(
+        popularity, tmdb_score, rt_score, vote_count,
+        release_date=media_dict.get("release_date"),
+    )
+
+    upsert_payload = {**media_dict, "popularity": popularity, "tmdb_score": tmdb_score, "imdb_id": media_dict.get("imdb_id", None), "vote_count": vote_count, "status": status, "popularity_score": popularity_score}
+    if status in _PRE_RELEASE_STATUSES:
+        upsert_payload["rt_score"] = None
+    if media_dict.get("media_type") == "movie":
+        upsert_payload["runtime"] = media_dict.get("runtime")
+    upsert_payload["title_logo_url"]    = media_dict.get("title_logo_url")
+    upsert_payload["title_logo_luminance"] = media_dict.get("title_logo_luminance")
+    upsert_payload["certification"]     = media_dict.get("certification")
+    upsert_payload["genres"]            = media_dict.get("genres") or []
+    upsert_payload["original_language"] = media_dict.get("original_language")
+    upsert_payload["is_documentary"]    = media_dict.get("is_documentary")
+    upsert_payload["is_limited_series"] = media_dict.get("is_limited_series")
+    upsert_payload["us_release_date"]   = media_dict.get("us_release_date")
+    return upsert_payload
+
+
 class SupabaseClient:
     """Wraps the Supabase Python SDK for the bot's read/write operations."""
 
@@ -739,31 +772,7 @@ class SupabaseClient:
         print(f"[Supabase] Upserting media: {media_dict.get('title')} (tmdb_id={media_dict.get('tmdb_id')})")
 
         try:
-            popularity   = media_dict.get("popularity", 0.0) or 0.0
-            tmdb_score   = media_dict.get("tmdb_score", 0) or 0
-            rt_score     = media_dict.get("rt_score")
-            vote_count   = media_dict.get("vote_count")
-            status       = media_dict.get("status")
-            if status in _PRE_RELEASE_STATUSES:
-                rt_score = None
-            popularity_score = compute_popularity_score(
-                popularity, tmdb_score, rt_score, vote_count,
-                release_date=media_dict.get("release_date"),
-            )
-
-            upsert_payload = {**media_dict, "popularity": popularity, "tmdb_score": tmdb_score, "imdb_id": media_dict.get("imdb_id", None), "vote_count": vote_count, "status": status, "popularity_score": popularity_score}
-            if status in _PRE_RELEASE_STATUSES:
-                upsert_payload["rt_score"] = None
-            if media_dict.get("media_type") == "movie":
-                upsert_payload["runtime"] = media_dict.get("runtime")
-            upsert_payload["title_logo_url"]    = media_dict.get("title_logo_url")
-            upsert_payload["title_logo_luminance"] = media_dict.get("title_logo_luminance")
-            upsert_payload["certification"]     = media_dict.get("certification")
-            upsert_payload["genres"]            = media_dict.get("genres") or []
-            upsert_payload["original_language"] = media_dict.get("original_language")
-            upsert_payload["is_documentary"]    = media_dict.get("is_documentary")
-            upsert_payload["is_limited_series"] = media_dict.get("is_limited_series")
-            upsert_payload["us_release_date"]   = media_dict.get("us_release_date")
+            upsert_payload = _media_payload(media_dict)
             self.client.table("media").upsert(upsert_payload, on_conflict="tmdb_id").execute()
 
             # Fetch the row id in a separate query — chaining .select() after
@@ -783,6 +792,28 @@ class SupabaseClient:
         except Exception as exc:
             print(f"[Supabase] Error upserting media '{media_dict.get('title')}': {exc}")
             return None
+
+    def insert_media_if_new(self, media_dict: dict) -> str | None:
+        """
+        Insert *media_dict* as a NEW row of public.media and never touch one
+        already there (B5.19): upsert_media's payload (_media_payload, the one
+        helper), sent with on_conflict="tmdb_id" and ignore_duplicates=True,
+        i.e. INSERT … ON CONFLICT (tmdb_id) DO NOTHING. Returns the new row's
+        id, or None when the number was already there: PostgREST returns only
+        the rows it inserted. It never updates a row, and errors propagate, so
+        the caller tells a failure from "already there".
+
+        For sync_trakt's awaited titles: get_catalog_tmdb_index prints and
+        swallows a failed chunk, so a title we DO have can look missing, and
+        upsert_media would overwrite its row.
+        """
+        response = (
+            self.client.table("media")
+            .upsert(_media_payload(media_dict), on_conflict="tmdb_id", ignore_duplicates=True)
+            .execute()
+        )
+        rows = response.data or []
+        return rows[0].get("id") if rows else None
 
     def upsert_streaming_availability(self, media_id: int, providers: dict[str, dict[str, list[str]]]) -> None:
         """
