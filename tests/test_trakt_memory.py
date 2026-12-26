@@ -93,13 +93,19 @@ REMEMBERED = [
      "first_aired": "2026-06-21T01:00:00.000Z"},
 ]
 
-# The media updates Phase A made before this order, for ROUTES, in order.
+# The media updates Phase A made before this order, for ROUTES, in order —
+# since B5.19 · 2 each also carrying None for a list the title is not in.
 UPDATES = [
-    (550, {"trakt_watchers_week": 100, "trakt_rating": 8.43, "trakt_vote_count": 2000, "trakt_trending_rank": 1}),
-    (348, {"trakt_watchers_week": 80, "trakt_rating": 8.1, "trakt_vote_count": 900}),
-    (1170608, {"trakt_anticipated_score": 4210, "trakt_rating": 6.5, "trakt_vote_count": 120}),
-    (1396, {"trakt_watchers_week": 500, "trakt_rating": 9.3, "trakt_vote_count": 30000, "trakt_trending_rank": 1}),
-    (94997, {"trakt_anticipated_score": 50, "trakt_rating": 8.2, "trakt_vote_count": 1000}),
+    (550, {"trakt_watchers_week": 100, "trakt_rating": 8.43, "trakt_vote_count": 2000, "trakt_trending_rank": 1,
+           "trakt_anticipated_score": None}),
+    (348, {"trakt_watchers_week": 80, "trakt_rating": 8.1, "trakt_vote_count": 900,
+           "trakt_trending_rank": None, "trakt_anticipated_score": None}),
+    (1170608, {"trakt_anticipated_score": 4210, "trakt_rating": 6.5, "trakt_vote_count": 120,
+               "trakt_watchers_week": None, "trakt_trending_rank": None}),
+    (1396, {"trakt_watchers_week": 500, "trakt_rating": 9.3, "trakt_vote_count": 30000, "trakt_trending_rank": 1,
+            "trakt_anticipated_score": None}),
+    (94997, {"trakt_anticipated_score": 50, "trakt_rating": 8.2, "trakt_vote_count": 1000,
+             "trakt_watchers_week": None, "trakt_trending_rank": None}),
 ]
 
 

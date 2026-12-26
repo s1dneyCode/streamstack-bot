@@ -47,24 +47,29 @@ Expected schema (create once in the Supabase dashboard / migrations):
                                       -- NEVER deleted. Excluded from reverify and the
                                       -- enrichment scan once set.
         trakt_watchers_week     int         -- NULL unless currently on a Trakt weekly-watched
-                                             -- list; cleared (not the row) when it drops off
+                                             -- list; cleared (not the row) when it drops off:
+                                             -- since B5.19 by Phase A's update, which carries
+                                             -- None for a list the title is not in, while it
+                                             -- is on another of the three; by the decay once
+                                             -- it is on none. A list that came back empty
+                                             -- clears nothing (its column is left out)
         trakt_trending_rank     int         -- NULL unless currently on Trakt's trending list;
-                                             -- 1-based rank, cleared when it drops off
+                                             -- 1-based rank, cleared when it drops off, as
+                                             -- trakt_watchers_week
         trakt_anticipated_score int         -- NULL until the title is on Trakt's anticipated
-                                             -- list (list_count); cleared by the decay once
-                                             -- the title is on none of the three lists — one
-                                             -- that left /anticipated (a title leaves it when
-                                             -- it premieres) but is still on weekly or
-                                             -- trending keeps its last value. Since B5.18
+                                             -- list (list_count); cleared when it drops off,
+                                             -- as trakt_watchers_week (a title leaves
+                                             -- /anticipated when it premieres). Since B5.18
                                              -- public.trakt_title_signals keeps the highest
                                              -- value it had, beside watchers_day (Trakt's
                                              -- daily most-watched), network and first_aired
                                              -- (a show's): Phase A writes them through
                                              -- trakt_remember_signals (remember_trakt_signals;
                                              -- trakt_memoria_20261226_migracion.sql)
-        trakt_rating            numeric(4,2) -- Trakt's all-time rating; NOT cleared on decay —
-                                             -- unlike the three fields above, this isn't a
-                                             -- weekly-list membership signal
+        trakt_rating            numeric(4,2) -- Trakt's all-time rating; NOT cleared on decay,
+                                             -- nor by an update (B5.19): written when it
+                                             -- comes — unlike the three fields above, this
+                                             -- isn't a weekly-list membership signal
         trakt_vote_count        int         -- Trakt's all-time vote count; also not cleared
         trakt_synced_at         timestamptz -- last time any Trakt list write touched this row;
                                              -- sync_trakt.py Phase A decays the three list
@@ -1454,6 +1459,9 @@ class SupabaseClient:
         trakt_trending_rank, trakt_anticipated_score, trakt_rating,
         trakt_vote_count. Always stamps trakt_synced_at = synced_at_iso so
         decay_trakt_heat() can later tell this row was refreshed this run.
+        A None clears its column: since B5.19 sync_trakt sends None for a
+        list the title is not in (and leaves out a list that came back
+        empty), never for trakt_rating or trakt_vote_count.
         """
         payload = {**fields, "trakt_synced_at": synced_at_iso}
         try:
@@ -1516,9 +1524,10 @@ class SupabaseClient:
         public.trakt_remember_signals(p_rows, p_synced_at) — migration
         TRAKT_MEMORY_MIGRATION (B5.18) — which writes public.trakt_title_signals,
         where the highest value stays, so a title keeps its anticipated score
-        there after it premieres and leaves /anticipated, whatever the decay
-        does to media.trakt_anticipated_score (it nulls it once the title is
-        on none of the three lists).
+        there after it premieres and leaves /anticipated, whatever Phase A
+        does to media.trakt_anticipated_score (since B5.19 an update nulls it
+        once the title leaves /anticipated, unless that list came back empty,
+        and the decay once the title is on none of the three lists).
 
         *rows* items are {"media_id": <media.id>, ...} with only the keys that
         have a value among anticipated (list_count of /anticipated),

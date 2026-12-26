@@ -78,8 +78,10 @@ Two phases:
   the same media_type go in ONE call to trakt_remember_signals (Claude's
   migration trakt_memoria_20261226_migracion.sql): public.trakt_title_signals
   keeps the highest value, so a title keeps its anticipated score there after
-  it premieres and leaves /anticipated, whatever the decay does to the column
-  (it nulls it once the title is on none of the three lists). A title
+  it premieres and leaves /anticipated, whatever Phase A does to the column
+  (since B5.19 an update nulls it once the title leaves /anticipated, unless
+  that list came back empty, and the decay once the title is on none of the
+  three lists). A title
   only in the daily list gets NO media update — the update stamps
   trakt_synced_at, which would keep its stale heat out of the decay. The
   daily list is the one list that may fail without failing the run (one
@@ -87,6 +89,20 @@ Two phases:
   trakt_remember_signals is one line naming the migration, any other error
   of that call one line with it, and the run goes on. Every request carries
   the User-Agent MovieRealmBot/1.0.
+
+  Since B5.19 a title that left a list stops showing that list's old value.
+  Phase A used to write only the fields of the lists a title appeared in,
+  and the decay clears only a title on none of the three: after the first
+  Trakt Lists run (26/12) 318 movies carried one of only 287 trending ranks
+  and 329 shows one of 289, so titles showed «N watching» with a rank they no
+  longer had. Now every media update carries the three list columns
+  (trakt_watchers_week, trakt_trending_rank, trakt_anticipated_score), None
+  for a list the title is not in; trakt_rating and trakt_vote_count are
+  written when they come and never nulled. A list that came back empty
+  clears nothing — an empty answer from Trakt is not news about 300 titles —
+  so its column is left out of that type's updates, with one line saying so
+  (the decay still clears a title on none of the three lists). The decay,
+  trakt_remember_signals, the daily list and Phase B are unchanged.
 
   Phase B — related-titles drain (bounded, state-driven, mirrors
   enrich_new_titles.py's queue). Takes up to TRAKT_RELATED_BATCH titles from
@@ -403,6 +419,28 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
               f"that update media, {len(daily_only)} more only in the daily list.")
         idx = db.get_catalog_tmdb_index(all_tmdb_ids + daily_only)  # still one lookup per type
 
+        # B5.19: every update carries the three list columns, None for a list
+        # the title is not in, so a title that left a list stops showing its
+        # old value there (the decay clears only titles on none of the three).
+        # Decided per title by the ids each list holds: a title IN a list whose
+        # item came without its count is left as it was, never sent None.
+        # trakt_rating and trakt_vote_count stay as they were: written when
+        # they come, never nulled. A list that came back empty clears nothing
+        # — an empty answer from Trakt is not news about 300 titles — so its
+        # column is left out of this type's updates, and one line says so.
+        listed: dict[str, set] = {}
+        for column, name, items in (("trakt_watchers_week", "most-watched", watched),
+                                    ("trakt_trending_rank", "trending", trending),
+                                    ("trakt_anticipated_score", "anticipated", anticipated)):
+            if items:
+                listed[column] = {(_title_obj(item, media_type).get("ids") or {}).get("tmdb") for item in items}
+            else:
+                print(f"[TRAKT SYNC]   {name} came back empty — {column} is left out of this run's {label} "
+                      "updates; an empty list clears nothing.")
+
+        def cleared(tmdb_id: int) -> dict:
+            return {column: None for column, ids in listed.items() if tmdb_id not in ids}
+
         for tmdb_id, fields in signals_by_tmdb_id.items():
             entry = idx.get(tmdb_id)
             if entry is None:
@@ -422,7 +460,7 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
                 # tv row (or vice versa) rather than silently corrupting it.
                 stats["type_mismatches"] += 1
                 continue
-            db.update_trakt_list_signals(tmdb_id, fields, run_start_iso)
+            db.update_trakt_list_signals(tmdb_id, {**cleared(tmdb_id), **fields}, run_start_iso)
             stats["updated"] += 1
 
         for tmdb_id, facts in memory_by_tmdb_id.items():
