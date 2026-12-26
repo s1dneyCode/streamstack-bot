@@ -79,7 +79,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from .trakt import DEFAULT_WINDOW_CALLS, DEFAULT_WINDOW_SECONDS, TraktClient, redact_query
-from .supabase_client import SupabaseClient, is_missing_function
+from .supabase_client import TRAKT_MEMORY_MIGRATION, SupabaseClient, is_missing_function
 
 DEFAULT_TRAKT_TOP_N = 300
 DEFAULT_TRAKT_RELATED_BATCH = 5000  # what trakt_sync.yml passes (3000 until B5.4); asked in RELATED_SLICE asks (the server caps one at 10,000)
@@ -149,26 +149,79 @@ def _paginate_top_n(fetch_page_fn, top_n: int, page_limit: int = PAGE_LIMIT) -> 
     return items[:top_n], calls
 
 
+def _show_facts(title: dict, media_type: str) -> dict:
+    """A show's network and first_aired, as a list asked with extended=full
+    carries them — each only when it is a non-empty string; {} for a movie
+    (B5.18). network is the broadcaster (HBO), not the platform (HBO Max):
+    it is remembered, never written as a provider."""
+    if media_type != "tv":
+        return {}
+    facts = {}
+    for key in ("network", "first_aired"):
+        value = title.get(key)
+        if isinstance(value, str) and value.strip():
+            facts[key] = value.strip()
+    return facts
+
+
+def _remember(db: SupabaseClient, rows: list[dict], run_start_iso: str) -> int:
+    """Phase A's one call to trakt_remember_signals (B5.18), after both types
+    and before the decay; no rows, no call. A server without the function:
+    one line naming TRAKT_MEMORY_MIGRATION. Any other error: one line with it.
+    Either way the run goes on — the next run sends everything again — and
+    this returns 0; otherwise what the server answered."""
+    if not rows:
+        return 0
+    print(f"\n[TRAKT SYNC] Phase A: remembering {len(rows)} title(s) in trakt_title_signals...")
+    try:
+        remembered = db.remember_trakt_signals(rows, run_start_iso)
+    except Exception as exc:
+        if is_missing_function(exc):
+            print(f"[TRAKT SYNC] WARNING: the server has no public.trakt_remember_signals — apply "
+                  f"{TRAKT_MEMORY_MIGRATION}; nothing remembered this run, and the run goes on.")
+        else:
+            message = " ".join(str(getattr(exc, "message", None) or exc).split())[:300]
+            print(f"[TRAKT SYNC] WARNING: remembering {len(rows)} title(s) failed — {type(exc).__name__}: "
+                  f"{message}; the run goes on, and the next run sends them again.")
+        return 0
+    print(f"[TRAKT SYNC]   remembered {remembered} title(s)")
+    return remembered
+
+
 def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top_n: int) -> dict:
     stats = {
         "updated": 0,
         "type_mismatches": 0,
         "unmatched_anticipated_ids": [],
         "api_calls": 0,
+        "remembered": 0,
     }
+    # What trakt_remember_signals gets, both types: {"media_id", ...} rows for
+    # the titles in our catalogue under the same media_type (B5.18).
+    to_remember: list[dict] = []
 
     for media_type in ("movie", "tv"):
         label = "movies" if media_type == "movie" else "shows"
-        print(f"\n[TRAKT SYNC] Phase A ({label}): fetching most-watched/trending/anticipated (top {top_n})...")
+        print(f"\n[TRAKT SYNC] Phase A ({label}): fetching most-watched/trending/anticipated "
+              f"and most-watched daily (top {top_n})...")
 
         signals_by_tmdb_id: dict[int, dict] = {}
         anticipated_tmdb_ids: set[int] = set()
+        # Beside the media updates, what to remember (B5.18), by tmdb_id:
+        # anticipated, watchers_day, and a show's network and first_aired —
+        # only the keys with a value.
+        memory_by_tmdb_id: dict[int, dict] = {}
 
         def accumulate(tmdb_id: int, **fields) -> None:
             existing = signals_by_tmdb_id.setdefault(tmdb_id, {})
             for k, v in fields.items():
                 if v is not None:
                     existing[k] = v
+
+        def remember(tmdb_id: int, **fields) -> None:
+            values = {k: v for k, v in fields.items() if v is not None}
+            if values:
+                memory_by_tmdb_id.setdefault(tmdb_id, {}).update(values)
 
         watched, calls = _paginate_top_n(
             lambda p, l: trakt.get_most_watched(media_type, "weekly", p, l), top_n
@@ -185,6 +238,7 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
                 trakt_rating=_round_rating(title.get("rating")),
                 trakt_vote_count=title.get("votes"),
             )
+            remember(tmdb_id, **_show_facts(title, media_type))
         print(f"[TRAKT SYNC]   most-watched: {len(watched)} item(s), {calls} call(s).")
 
         trending, calls = _paginate_top_n(
@@ -215,11 +269,38 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
                 trakt_rating=_round_rating(title.get("rating")),
                 trakt_vote_count=title.get("votes"),
             )
+            remember(tmdb_id, anticipated=item.get("list_count"), **_show_facts(title, media_type))
         print(f"[TRAKT SYNC]   anticipated: {len(anticipated)} item(s), {calls} call(s).")
 
+        # The fourth list (B5.18), only remembered — never a media update.
+        # THE TRAP: an update stamps trakt_synced_at, and trakt_decay_heat
+        # clears only rows with an older stamp, so a title that is only here
+        # must not be stamped: its stale heat would stay alive. It is the one
+        # list that may fail without failing the run (treated as empty); a
+        # 401 or 403 still ends the run — SystemExit is not an Exception.
+        try:
+            daily, calls = _paginate_top_n(
+                lambda p, l: trakt.get_most_watched(media_type, "daily", p, l), top_n
+            )
+        except Exception as exc:
+            print(f"[TRAKT SYNC]   most-watched daily: failed — {redact_query(str(exc))}; "
+                  "treated as empty, and the run goes on.")
+            daily, calls = [], 0
+        else:
+            print(f"[TRAKT SYNC]   most-watched daily: {len(daily)} item(s), {calls} call(s).")
+        stats["api_calls"] += calls
+        for item in daily:
+            title = _title_obj(item, media_type)
+            tmdb_id = (title.get("ids") or {}).get("tmdb")
+            if tmdb_id is None:
+                continue
+            remember(tmdb_id, watchers_day=item.get("watcher_count"), **_show_facts(title, media_type))
+
         all_tmdb_ids = list(signals_by_tmdb_id.keys())
-        print(f"[TRAKT SYNC]   {len(all_tmdb_ids)} unique tmdb_id(s) seen across all three {label} lists.")
-        idx = db.get_catalog_tmdb_index(all_tmdb_ids)
+        daily_only = [tmdb_id for tmdb_id in memory_by_tmdb_id if tmdb_id not in signals_by_tmdb_id]
+        print(f"[TRAKT SYNC]   {len(all_tmdb_ids)} unique tmdb_id(s) seen across the three {label} lists "
+              f"that update media, {len(daily_only)} more only in the daily list.")
+        idx = db.get_catalog_tmdb_index(all_tmdb_ids + daily_only)  # still one lookup per type
 
         for tmdb_id, fields in signals_by_tmdb_id.items():
             entry = idx.get(tmdb_id)
@@ -236,6 +317,14 @@ def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top
                 continue
             db.update_trakt_list_signals(tmdb_id, fields, run_start_iso)
             stats["updated"] += 1
+
+        for tmdb_id, facts in memory_by_tmdb_id.items():
+            entry = idx.get(tmdb_id)
+            if entry is None or entry["media_type"] != media_type:
+                continue  # outside our catalogue, or a same-numbered title of the other type
+            to_remember.append({"media_id": entry["id"], **facts})
+
+    stats["remembered"] = _remember(db, to_remember, run_start_iso)
 
     print("\n[TRAKT SYNC] Phase A: decaying stale heat (rows not refreshed this run)...")
     try:
@@ -519,6 +608,7 @@ def main(clock=None) -> None:
         f"related_by_imdb={phase_b['related_by_imdb']} related_by_tmdb={phase_b['related_by_tmdb']} "
         f"api_calls~{phase_a['api_calls']} "
         f"{trakt.rate_limit_summary()} "
+        f"remembered={phase_a.get('remembered', 0)} "
         f"unmatched_anticipated_sample={sample}"
     )
     if phase_b.get("stuck_at") or phase_b.get("queue_failed"):

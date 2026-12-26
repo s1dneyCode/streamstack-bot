@@ -348,6 +348,10 @@ _TRANSIENT_RPC_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.Remot
 # call returns the full page, at most TRAKT_DECAY_MAX_CALLS times.
 TRAKT_DECAY_PAGE = 200
 TRAKT_DECAY_MAX_CALLS = 50
+# What Phase A remembers from Trakt's lists (B5.18): public.trakt_title_signals
+# and its one door, public.trakt_remember_signals(p_rows, p_synced_at) — Claude's
+# migration. A server without it: one line naming the file, and the run goes on.
+TRAKT_MEMORY_MIGRATION = "trakt_memoria_20261226_migracion.sql"
 
 
 def is_missing_function(exc: BaseException) -> bool:
@@ -1459,6 +1463,31 @@ class SupabaseClient:
             if n < TRAKT_DECAY_PAGE:
                 break
         return decayed, calls
+
+    def remember_trakt_signals(self, rows: list[dict], synced_at_iso: str) -> int:
+        """
+        What Phase A learned from Trakt's lists, kept: ONE call to
+        public.trakt_remember_signals(p_rows, p_synced_at) — migration
+        TRAKT_MEMORY_MIGRATION (B5.18) — which writes public.trakt_title_signals,
+        where the highest value stays, so a title that leaves /anticipated
+        when it premieres keeps its score there while the trakt_* columns on
+        media are nulled by the decay.
+
+        *rows* items are {"media_id": <media.id>, ...} with only the keys that
+        have a value among anticipated (list_count of /anticipated),
+        watchers_day (watcher_count of /watched/daily), network and
+        first_aired (a show's, from a list asked with extended=full). p_rows
+        goes as a JSON array, never a string. Returns the integer the server
+        answers.
+
+        Not retried: any error propagates, PGRST202 included — sync_trakt
+        says one line and the run goes on; the next run sends everything again.
+        """
+        return _rpc_int(
+            self.client.rpc("trakt_remember_signals", {"p_rows": list(rows), "p_synced_at": synced_at_iso})
+            .execute()
+            .data
+        )
 
     def get_titles_for_related_drain(self, limit: int, before_iso: str) -> list[dict]:
         """

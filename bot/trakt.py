@@ -30,6 +30,9 @@ from .rate_limiter import RateLimiter
 from .utils import redact_exception as _redacted, redact_query  # noqa: F401 — sync_trakt imports redact_query from here
 
 TRAKT_BASE = "https://api.trakt.tv"
+# Every request names the bot (B5.18): Trakt's required-headers guide asks for
+# AppName/version, and says requests without a proper User-Agent may be blocked.
+USER_AGENT = "MovieRealmBot/1.0"
 
 # Trakt's documented limit is ~1000 GET/5min (~3.3/s); stay a bit under it.
 # B5.1: at this pace run #23 still hit eight 429s (Retry-After 300 s each),
@@ -110,6 +113,7 @@ class TraktClient:
             "trakt-api-key": client_id,
             "trakt-api-version": "2",
             "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
         }
         self._limiter = RateLimiter(rate=TRAKT_RATE_LIMIT)
         self._clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
