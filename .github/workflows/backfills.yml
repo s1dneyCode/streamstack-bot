@@ -37,6 +37,7 @@ on:
           - credits-order
           - cast-photos
           - cast-characters
+          - renamed-providers
           - mixed-titles
       role:
         description: 'Credits role filter (optional, e.g. producer). Only used when job == credits.'
@@ -573,6 +574,24 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python -m bot.backfill_cast_characters
+
+  refresh-renamed-providers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: github.event.inputs.job == 'renamed-providers'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Refresh renamed providers
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python -m bot.refresh_renamed_providers
 
   fix-mixed-titles:
     runs-on: ubuntu-latest

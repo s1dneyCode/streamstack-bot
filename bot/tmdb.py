@@ -47,6 +47,19 @@ CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
 # certifications are kept (regional_release_dates, regional_certifications):
 # one constant, no second list.
 
+# B5.21: the name the app knows for a provider TMDB renamed, by its
+# provider_id. TMDB renamed Apple's subscription, id 350, from "Apple TV Plus"
+# to "Apple TV"; ALLOWED_PROVIDERS and the published app know only the old
+# name (the app has a logo for no other), so every writer dropped it.
+# get_watch_providers gives this name to an entry with that id, whatever its
+# provider_name says, so the writers and the catalogue's door read it alike.
+# BY ID, NEVER BY NAME: "Apple TV" was the store's name (id 2, "Apple TV
+# Store" now) before it was the subscription's, and mapping the name would
+# turn a rental into a subscription. bot/refresh_renamed_providers.py, launched
+# by hand, writes again the providers of the titles we have that TMDB lists
+# under these ids.
+PROVIDER_NAME_BY_ID = {350: "Apple TV Plus"}
+
 # TMDb's release types, the ones public.media_release_dates keeps per country
 # (B5.11; the server's CHECK is 1..6): 1 premiere, 2 theatrical (limited),
 # 3 theatrical, 4 digital, 5 physical, 6 TV.
@@ -1291,13 +1304,18 @@ class TmdbClient:
         provider_id: int,
         pages: int = 50,
         genre_map: dict[int, str] | None = None,
+        region: str = "US",
     ) -> list[dict]:
         """
         Fetch movies or TV shows available via a specific watch provider
         through /discover/{media_type}, sorted by popularity desc.
 
-        US region, flatrate (subscription) only — no rent/buy. *media_type*
-        must be 'movie' or 'tv'.
+        Flatrate (subscription) only — no rent/buy — in *region*, the
+        watch_region (US unless asked; B5.21's refresh_renamed_providers asks
+        each of CURATED_REGIONS). *media_type* must be 'movie' or 'tv'. At
+        most *pages* pages, and since B5.21 it stops after TMDB's total_pages:
+        until then it asked every page up to *pages*, the ones past the end
+        coming back empty.
         """
         genre_map = genre_map or {}
         endpoint = "/discover/movie" if media_type == "movie" else "/discover/tv"
@@ -1305,12 +1323,13 @@ class TmdbClient:
         results: list[dict] = []
 
         for page in range(1, pages + 1):
-            print(f"[TMDB] Fetching page {page}/{pages} of discover {media_type} (provider={provider_id})...")
+            print(f"[TMDB] Fetching page {page}/{pages} of discover {media_type} "
+                  f"(provider={provider_id}, region={region})...")
             data = self._get(
                 endpoint,
                 params={
                     "with_watch_providers": provider_id,
-                    "watch_region": "US",
+                    "watch_region": region,
                     "watch_monetization_types": "flatrate",
                     "sort_by": "popularity.desc",
                     "language": "en-US",
@@ -1358,7 +1377,12 @@ class TmdbClient:
                     }
                 )
 
-        print(f"[TMDB] Collected {len(results)} unique discover {media_type} (provider={provider_id}).")
+            # B5.21: TMDB's last page is the last one asked.
+            if page >= (data.get("total_pages") or 1):
+                break
+
+        print(f"[TMDB] Collected {len(results)} unique discover {media_type} "
+              f"(provider={provider_id}, region={region}).")
         return results
 
     def get_discover_by_language(
@@ -1838,6 +1862,11 @@ class TmdbClient:
         Pass a pre-fetched /movie|tv/{id}/watch/providers payload via *data*
         to avoid a second request when the caller already has one (e.g. via
         append_to_response=watch/providers on the detail call).
+
+        Since B5.21 an entry whose provider_id is in PROVIDER_NAME_BY_ID gets
+        that name, whatever its provider_name says (by id, never by name); any
+        other entry keeps TMDB's name. Each list keeps TMDB's order and holds
+        a name once.
         """
         if data is None:
             try:
@@ -1846,10 +1875,18 @@ class TmdbClient:
                 print(f"[TMDB] Could not fetch watch providers for {media_type}/{tmdb_id}: {exc}")
                 return {region: {"flatrate": [], "rent": [], "buy": []} for region in regions}
 
+        def names(entries) -> list[str]:
+            kept: list[str] = []
+            for p in entries:
+                name = PROVIDER_NAME_BY_ID.get(p.get("provider_id")) or p.get("provider_name")
+                if name and name not in kept:
+                    kept.append(name)
+            return kept
+
         results = data.get("results", {})
         return {
             region: {
-                kind: [p["provider_name"] for p in (results.get(region) or {}).get(kind, []) if p.get("provider_name")]
+                kind: names((results.get(region) or {}).get(kind, []))
                 for kind in ("flatrate", "rent", "buy")
             }
             for region in regions
