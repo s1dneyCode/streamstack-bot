@@ -1,9 +1,17 @@
 """
-Trakt sync — daily while the related-titles backlog is re-drained, then back
-to Mondays (decision 1.439; .github/workflows/trakt_sync.yml). Writes
-trakt_watchers_week, trakt_trending_rank, trakt_anticipated_score,
-trakt_rating, trakt_vote_count, trakt_synced_at, trakt_related_synced_at and
-public.media_related.
+Trakt sync — one script, two workflows since B5.18, chosen by TRAKT_PHASES.
+Trakt Lists (.github/workflows/trakt_lists.yml, hourly at :11) runs Phase A
+alone ("lists") and, on its schedule, does nothing while the lists are younger
+than TRAKT_LISTS_MIN_AGE_HOURS (5 there): the newest trakt_synced_at among tv
+rows that carry a list signal (SupabaseClient.latest_trakt_list_sync). Trakt
+Sync (.github/workflows/trakt_sync.yml, daily at 02:17) runs Phase B alone
+("related"): the re-drain of decision 1.439 finished in December, and the
+daily run now covers new titles. "both", the default, runs A then B as before;
+anything else exits 1 before any client is built, and the phase a run does not
+do counts zero in its SUMMARY. Writes trakt_watchers_week, trakt_trending_rank,
+trakt_anticipated_score, trakt_rating, trakt_vote_count, trakt_synced_at,
+trakt_related_synced_at, public.media_related and, through
+trakt_remember_signals, public.trakt_title_signals.
 
 The app reads what this writes. Home's Trending This Week rail and its hero
 banner order by trakt_watchers_week (get_trending_this_week);
@@ -26,11 +34,31 @@ Two phases:
   possible; a mismatch is skipped and counted, never written to the wrong
   row. Once both media_types are done, decay_trakt_heat() nulls the three
   list-membership columns (not trakt_rating/trakt_vote_count) on any row
-  that didn't get refreshed this run — i.e. it fell off every list —
+  that didn't get refreshed this run — i.e. it is on none of these three
+  lists (the daily list, below, refreshes no row) —
   through the server's trakt_decay_heat (migration 20261025160000), 200
   rows a call while a call returns 200, at most 50 calls. Anticipated
   tmdb_ids we don't have in the catalog are expected (mostly unreleased
   titles) and only logged, never inserted.
+
+  Since B5.18 Phase A also remembers. Each media_type asks a fourth list,
+  the daily most-watched (top TRAKT_TOP_N too), and keeps by tmdb_id only
+  the values it has among anticipated (list_count), watchers_day (the daily
+  watcher_count) and a show's network and first_aired (from the lists asked
+  with extended=full; network is the broadcaster, never a provider). Once
+  both types are done, before the decay, the titles in our catalogue under
+  the same media_type go in ONE call to trakt_remember_signals (Claude's
+  migration trakt_memoria_20261226_migracion.sql): public.trakt_title_signals
+  keeps the highest value, so a title keeps its anticipated score there after
+  it premieres and leaves /anticipated, whatever the decay does to the column
+  (it nulls it once the title is on none of the three lists). A title
+  only in the daily list gets NO media update — the update stamps
+  trakt_synced_at, which would keep its stale heat out of the decay. The
+  daily list is the one list that may fail without failing the run (one
+  line, treated as empty); a 401 or 403 still ends it. A server without
+  trakt_remember_signals is one line naming the migration, any other error
+  of that call one line with it, and the run goes on. Every request carries
+  the User-Agent MovieRealmBot/1.0.
 
   Phase B — related-titles drain (bounded, state-driven, mirrors
   enrich_new_titles.py's queue). Takes up to TRAKT_RELATED_BATCH titles from
@@ -61,7 +89,10 @@ going" default: Phase A's list fetches are allowed to raise straight out of
 main() (no top-level try/except) — a broken auth header or a Trakt API
 shape change should fail the run loudly (red CI) rather than silently
 write partial/empty signals for weeks; a missing server function fails
-fast too, naming its migration. The deliberate exceptions: Phase A's decay
+fast too, naming its migration. The deliberate exceptions: since B5.18, the
+daily most-watched list, treated as empty when it fails, and
+trakt_remember_signals, whose failure — a missing function included — is
+one line while the run goes on; Phase A's decay
 logs any other error and lets Phase B run; Phase B's per-title loop catches
 and counts — one show's /related lookup failing shouldn't abort a
 5,000-title drain; and a queue slice that fails for good stops the drain
@@ -104,6 +135,14 @@ MAX_TRAKT_WINDOW_SECONDS = 600
 # that has one costs one Trakt call instead of resolve + /related (B5.1).
 _IMDB_ID = re.compile(r"tt\d+")
 PAGE_LIMIT = 100  # Trakt's page size per request for list endpoints
+# Which phases a run does (B5.18): "both" (the default, the behaviour before),
+# "lists" (Phase A alone — trakt_lists.yml, hourly) or "related" (Phase B
+# alone — trakt_sync.yml, daily). Anything else exits 1 before any client.
+TRAKT_PHASES_VALUES = ("both", "lists", "related")
+DEFAULT_TRAKT_PHASES = "both"
+# With "lists" only: above 0, a run whose lists are younger than this many
+# hours does nothing (trakt_lists.yml passes 5 on its schedule, 0 by hand).
+DEFAULT_TRAKT_LISTS_MIN_AGE_HOURS = 0
 
 _TITLE_KEY = {"movie": "movie", "tv": "show"}
 
@@ -168,8 +207,9 @@ def _remember(db: SupabaseClient, rows: list[dict], run_start_iso: str) -> int:
     """Phase A's one call to trakt_remember_signals (B5.18), after both types
     and before the decay; no rows, no call. A server without the function:
     one line naming TRAKT_MEMORY_MIGRATION. Any other error: one line with it.
-    Either way the run goes on — the next run sends everything again — and
-    this returns 0; otherwise what the server answered."""
+    Either way the run goes on — nothing is kept for later; the next run
+    sends all that its own lists hold — and this returns 0; otherwise what
+    the server answered."""
     if not rows:
         return 0
     print(f"\n[TRAKT SYNC] Phase A: remembering {len(rows)} title(s) in trakt_title_signals...")
@@ -182,20 +222,34 @@ def _remember(db: SupabaseClient, rows: list[dict], run_start_iso: str) -> int:
         else:
             message = " ".join(str(getattr(exc, "message", None) or exc).split())[:300]
             print(f"[TRAKT SYNC] WARNING: remembering {len(rows)} title(s) failed — {type(exc).__name__}: "
-                  f"{message}; the run goes on, and the next run sends them again.")
+                  f"{message}; the run goes on, and the next run sends all that its own lists hold.")
         return 0
     print(f"[TRAKT SYNC]   remembered {remembered} title(s)")
     return remembered
 
 
-def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top_n: int) -> dict:
-    stats = {
+def _phase_a_stats() -> dict:
+    """Phase A's counters at zero — also what the SUMMARY reads when a run
+    does not do Phase A (TRAKT_PHASES=related)."""
+    return {
         "updated": 0,
         "type_mismatches": 0,
         "unmatched_anticipated_ids": [],
         "api_calls": 0,
         "remembered": 0,
     }
+
+
+def _phase_b_stats() -> dict:
+    """Phase B's counters at zero — also what the SUMMARY reads when a run
+    does not do Phase B (TRAKT_PHASES=lists). See _run_phase_b for each."""
+    return {"scanned": 0, "resolved": 0, "unresolved": 0, "related_rows": 0, "errors": 0,
+            "related_by_imdb": 0, "related_by_tmdb": 0,
+            "stuck_at": None, "queue_failed": None, "budget_reached": False}
+
+
+def _run_phase_a(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, top_n: int) -> dict:
+    stats = _phase_a_stats()
     # What trakt_remember_signals gets, both types: {"media_id", ...} rows for
     # the titles in our catalogue under the same media_type (B5.18).
     to_remember: list[dict] = []
@@ -353,9 +407,7 @@ def _run_phase_b(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, bat
     # back (the stamps are not landing), or None. queue_failed: what a slice
     # that failed for good raised (after the client's retries), or None.
     # budget_reached: the time budget stopped the drain (a plan, not a failure).
-    stats = {"scanned": 0, "resolved": 0, "unresolved": 0, "related_rows": 0, "errors": 0,
-             "related_by_imdb": 0, "related_by_tmdb": 0,
-             "stuck_at": None, "queue_failed": None, "budget_reached": False}
+    stats = _phase_b_stats()
     now = clock if clock is not None else (lambda: datetime.now(timezone.utc))
 
     def out_of_time() -> bool:
@@ -548,12 +600,48 @@ def _drain_one(trakt: TraktClient, db: SupabaseClient, run_start_iso: str, row: 
         return False
 
 
+def _hours_minutes(age: timedelta) -> str:
+    minutes = max(int(age.total_seconds() // 60), 0)
+    return f"{minutes // 60} h {minutes % 60} min"
+
+
+def _lists_are_fresh(db: SupabaseClient, now: datetime, min_age_hours: float) -> bool:
+    """True when the newest tv row with a list signal was stamped less than
+    *min_age_hours* before *now* (B5.18): one line with its age, and the run
+    does nothing. No such row, or a read that fails: one line saying so, and
+    the run goes on — never a reason to skip."""
+    try:
+        latest = db.latest_trakt_list_sync()
+    except Exception as exc:
+        message = " ".join(str(getattr(exc, "message", None) or exc).split())[:300]
+        print(f"[TRAKT SYNC] the lists' age could not be read — {type(exc).__name__}: {message}; running.")
+        return False
+    if latest is None:
+        print("[TRAKT SYNC] no tv row carries a list signal yet — running.")
+        return False
+    age = now - latest
+    if age < timedelta(hours=min_age_hours):
+        print(f"[TRAKT SYNC] the lists are {_hours_minutes(age)} old (newest tv trakt_synced_at "
+              f"{latest.isoformat()}), under TRAKT_LISTS_MIN_AGE_HOURS={min_age_hours:g} — "
+              "nothing to do this run; no Trakt request.")
+        return True
+    print(f"[TRAKT SYNC] the lists are {_hours_minutes(age)} old, at least "
+          f"TRAKT_LISTS_MIN_AGE_HOURS={min_age_hours:g} — running.")
+    return False
+
+
 def main(clock=None) -> None:
     """*clock* returns the current instant (aware UTC) — the run's start, the
     time budget's checks and the client's pause all read it; injected by
     tests, the real clock otherwise."""
     print("[TRAKT SYNC] Starting Trakt sync...")
     config = load_env()
+
+    # B5.18: which phases this run does — refused before any client is built.
+    phases = (os.environ.get("TRAKT_PHASES") or DEFAULT_TRAKT_PHASES).strip()
+    if phases not in TRAKT_PHASES_VALUES:
+        print(f"[TRAKT SYNC] ERROR: TRAKT_PHASES must be one of {', '.join(TRAKT_PHASES_VALUES)} (got {phases!r}).")
+        sys.exit(1)
 
     clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
     now = clock()
@@ -587,15 +675,23 @@ def main(clock=None) -> None:
             f"(got {window_seconds})."
         )
         sys.exit(1)
+    min_age_hours = float(os.environ.get("TRAKT_LISTS_MIN_AGE_HOURS") or DEFAULT_TRAKT_LISTS_MIN_AGE_HOURS)
     deadline = now + timedelta(minutes=budget_min)
 
+    db = SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"])
+    # The minimum age counts only with "lists" (trakt_lists.yml's schedule):
+    # the database is asked first, so lists that are still fresh cost no
+    # Trakt request at all.
+    if phases == "lists" and min_age_hours > 0 and _lists_are_fresh(db, now, min_age_hours):
+        return
     trakt = TraktClient(client_id=config["TRAKT_CLIENT_ID"], clock=clock,
                         window_calls=window_calls, window_seconds=window_seconds)
-    db = SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"])
 
-    phase_a = _run_phase_a(trakt, db, run_start_iso, top_n)
-    phase_b = _run_phase_b(trakt, db, run_start_iso, related_batch,
-                           deadline=deadline, clock=clock, budget_min=budget_min)
+    # The phase this run does not do counts zero in the SUMMARY.
+    phase_a = _run_phase_a(trakt, db, run_start_iso, top_n) if phases != "related" else _phase_a_stats()
+    phase_b = (_run_phase_b(trakt, db, run_start_iso, related_batch,
+                            deadline=deadline, clock=clock, budget_min=budget_min)
+               if phases != "lists" else _phase_b_stats())
 
     sample = phase_a["unmatched_anticipated_ids"][:10]
     print(
@@ -608,6 +704,7 @@ def main(clock=None) -> None:
         f"related_by_imdb={phase_b['related_by_imdb']} related_by_tmdb={phase_b['related_by_tmdb']} "
         f"api_calls~{phase_a['api_calls']} "
         f"{trakt.rate_limit_summary()} "
+        f"phases={phases} "
         f"remembered={phase_a.get('remembered', 0)} "
         f"unmatched_anticipated_sample={sample}"
     )

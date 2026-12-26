@@ -48,8 +48,18 @@ Expected schema (create once in the Supabase dashboard / migrations):
                                              -- list; cleared (not the row) when it drops off
         trakt_trending_rank     int         -- NULL unless currently on Trakt's trending list;
                                              -- 1-based rank, cleared when it drops off
-        trakt_anticipated_score int         -- NULL unless currently on Trakt's anticipated
-                                             -- list (list_count); cleared when it drops off
+        trakt_anticipated_score int         -- NULL until the title is on Trakt's anticipated
+                                             -- list (list_count); cleared by the decay once
+                                             -- the title is on none of the three lists — one
+                                             -- that left /anticipated (a title leaves it when
+                                             -- it premieres) but is still on weekly or
+                                             -- trending keeps its last value. Since B5.18
+                                             -- public.trakt_title_signals keeps the highest
+                                             -- value it had, beside watchers_day (Trakt's
+                                             -- daily most-watched), network and first_aired
+                                             -- (a show's): Phase A writes them through
+                                             -- trakt_remember_signals (remember_trakt_signals;
+                                             -- trakt_memoria_20261226_migracion.sql)
         trakt_rating            numeric(4,2) -- Trakt's all-time rating; NOT cleared on decay —
                                              -- unlike the three fields above, this isn't a
                                              -- weekly-list membership signal
@@ -57,7 +67,11 @@ Expected schema (create once in the Supabase dashboard / migrations):
         trakt_synced_at         timestamptz -- last time any Trakt list write touched this row;
                                              -- sync_trakt.py Phase A decays the three list
                                              -- signals above on any row where this predates
-                                             -- the current run (i.e. it fell off every list)
+                                             -- the current run (i.e. it is on none of the
+                                             -- weekly-watched, trending and anticipated
+                                             -- lists; the daily list stamps no row); its
+                                             -- newest tv value with a signal is how old
+                                             -- the lists are (latest_trakt_list_sync, B5.18)
         trakt_related_synced_at timestamptz -- NULL until sync_trakt.py Phase B populates this
                                              -- row's media_related rows; drives that phase's
                                              -- state scan, same pattern as enriched_at
@@ -1420,8 +1434,9 @@ class SupabaseClient:
         """
         Null out trakt_watchers_week, trakt_trending_rank, and
         trakt_anticipated_score on any row whose trakt_synced_at predates
-        *run_start_iso* — i.e. it didn't appear on any Trakt list this run,
-        so its old heat numbers are stale. A row never synced (NULL) is left
+        *run_start_iso* — i.e. it didn't appear this run on any of the three
+        lists that update media (the daily list, B5.18, stamps no row), so
+        its old heat numbers are stale. A row never synced (NULL) is left
         alone. Returns (rows decayed, calls made).
 
         Through public.trakt_decay_heat(p_before, p_limit) — migration
@@ -1469,9 +1484,10 @@ class SupabaseClient:
         What Phase A learned from Trakt's lists, kept: ONE call to
         public.trakt_remember_signals(p_rows, p_synced_at) — migration
         TRAKT_MEMORY_MIGRATION (B5.18) — which writes public.trakt_title_signals,
-        where the highest value stays, so a title that leaves /anticipated
-        when it premieres keeps its score there while the trakt_* columns on
-        media are nulled by the decay.
+        where the highest value stays, so a title keeps its anticipated score
+        there after it premieres and leaves /anticipated, whatever the decay
+        does to media.trakt_anticipated_score (it nulls it once the title is
+        on none of the three lists).
 
         *rows* items are {"media_id": <media.id>, ...} with only the keys that
         have a value among anticipated (list_count of /anticipated),
@@ -1481,13 +1497,39 @@ class SupabaseClient:
         answers.
 
         Not retried: any error propagates, PGRST202 included — sync_trakt
-        says one line and the run goes on; the next run sends everything again.
+        says one line and the run goes on; nothing is kept for later, and the
+        next run sends all that its own lists hold.
         """
         return _rpc_int(
             self.client.rpc("trakt_remember_signals", {"p_rows": list(rows), "p_synced_at": synced_at_iso})
             .execute()
             .data
         )
+
+    def latest_trakt_list_sync(self) -> datetime | None:
+        """
+        How fresh Trakt's lists are, for Trakt Lists' hourly schedule (B5.18):
+        the newest trakt_synced_at among tv rows that carry one of the three
+        list signals (trakt_watchers_week, trakt_trending_rank,
+        trakt_anticipated_score), as an aware datetime; None when no such row
+        exists. tv because Phase A writes movies first: a run that died
+        halfway does not count as fresh. ONE read — or_ of the three "not
+        null", newest first, one row — the shape media_trakt_heat_live_idx
+        serves in under 1 ms (measured by Claude). Any error propagates:
+        sync_trakt says so and runs.
+        """
+        response = (
+            self.client.table("media")
+            .select("trakt_synced_at")
+            .eq("media_type", "tv")
+            .or_("trakt_watchers_week.not.is.null,trakt_trending_rank.not.is.null,"
+                 "trakt_anticipated_score.not.is.null")
+            .order("trakt_synced_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        rows = response.data or []
+        return _aware_stamp(rows[0].get("trakt_synced_at")) if rows else None
 
     def get_titles_for_related_drain(self, limit: int, before_iso: str) -> list[dict]:
         """

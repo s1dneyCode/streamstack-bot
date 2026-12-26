@@ -15,6 +15,13 @@ What moved in B5.6: timeout-minutes 90 → 100, and its pin asserts the margin
 — the budget, one window and two capped Retry-After from the code's own
 constants, plus a setup allowance — instead of the number.
 
+What moved in B5.18: the re-drain of decision 1.439 finished in December, so
+the daily run stays daily and covers new titles, and the lists moved to their
+own hourly workflow (trakt_lists.yml, tests/test_workflow_trakt_lists.py).
+The header pin asks for "trakt_lists.yml" and refuses "back to Mondays"; the
+step passes TRAKT_PHASES: related. The cron, batch, budget, margin and window
+pins stay.
+
 The workflow is read as TEXT: the CI tests job installs only requirements.txt,
 which carries no YAML library. Run from the repo root:
     python -m unittest discover -s tests -t . -v
@@ -142,12 +149,23 @@ class TraktSyncCadenceTest(unittest.TestCase):
         self.assertIn("420 requests per 300 s", header(self.text))
 
     def test_the_file_says_why_until_when_and_how_much(self):
+        # B5.18: the re-drain is over and the lists moved to trakt_lists.yml,
+        # so the header no longer promises Mondays (it asked for "back to
+        # Mondays", "131,456" and "≈ 44 days" until then).
         head = self.text.splitlines()[0]
         self.assertTrue(head.startswith("#"), head)
-        for words in ("decision 1.439", "back to Mondays", "131,456", "≈ 44 days", "80"):
+        for words in ("decision 1.439", "trakt_lists.yml", "80"):
             with self.subTest(words=words):
                 self.assertIn(words, header(self.text))
+        self.assertNotIn("back to Mondays", header(self.text))
         self.assertNotIn("56,411", header(self.text))   # B5's count, before the server measured the queue
+
+    def test_the_daily_run_drains_related_titles_only(self):
+        # B5.18: Phase A runs hourly in Trakt Lists; this run is Phase B alone.
+        self.assertRegex(self.text, r"(?m)^\s+TRAKT_PHASES: related\s*$")
+        self.assertEqual(self.text.count("TRAKT_PHASES"), 1)
+        # Positive control: a commented line is not an active one.
+        self.assertNotRegex("#          TRAKT_PHASES: related\n", r"(?m)^\s+TRAKT_PHASES: related\s*$")
 
 
 if __name__ == "__main__":

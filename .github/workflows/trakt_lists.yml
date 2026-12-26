@@ -1,0 +1,53 @@
+# Trakt Lists (B5.18): Phase A of bot/sync_trakt.py alone (TRAKT_PHASES: lists)
+# — Trakt's weekly most-watched, trending, anticipated and daily most-watched
+# lists, for movies and shows: the trakt_* columns that Home's Trending, New in
+# Theatres and Coming Soon read (the daily list writes none of them), the heat
+# of titles on none of the other three lists decayed, and what the lists say
+# remembered in public.trakt_title_signals
+# (Claude's migration trakt_memoria_20261226_migracion.sql; without it, one
+# line naming it and the run goes on). Until B5.18 Phase A ran inside Trakt
+# Sync once a day, and its 02:17 UTC schedule really started between 07:59 and
+# 09:07 UTC from 17 to 25/12.
+# Hourly at :11, off the top of the hour that GitHub delays. GitHub fires an
+# hourly schedule far less than hourly — Posters HD, hourly, started 23 times
+# in the six days 20 to 25/12, out of 144 — so the script decides: on the
+# schedule TRAKT_LISTS_MIN_AGE_HOURS is 5, and a run whose lists (the newest
+# trakt_synced_at among tv rows that carry a list signal) are younger than that
+# says so in one line and ends, exit 0, with no Trakt request: 3 or 4 real runs
+# a day. A run by hand passes 0 and always runs. About 24 Trakt list calls a
+# run, seconds of work: the 20 minutes hold one request's two Retry-After at
+# 300 s, plus the setup.
+# The related-titles drain (Phase B) stays in trakt_sync.yml, daily. The job's
+# only secrets are the three Trakt Sync uses, on the step that runs the script.
+# tests/test_workflow_trakt_lists.py pins this file; change it in the same commit.
+name: Trakt Lists
+
+on:
+  schedule:
+    - cron: '11 * * * *'  # hourly at :11 UTC; the script skips while the lists are under 5 h old
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  trakt-lists:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run Trakt lists
+        env:
+          PYTHONUNBUFFERED: '1'
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          TRAKT_PHASES: lists
+          TRAKT_LISTS_MIN_AGE_HOURS: ${{ github.event_name == 'schedule' && '5' || '0' }}
+        run: python -m bot.sync_trakt
