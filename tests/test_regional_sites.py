@@ -143,7 +143,7 @@ class _Db:
     def get_media_poster_state_by_tmdb_ids(self, tmdb_ids): return {}
     def get_titles_to_reverify(self, today, limit=None): return copy.deepcopy(self.reverify)
     def get_movies_missing_rt_score(self, today): return []
-    def get_returning_series(self, limit=None): return []
+    def get_followed_shows(self, today=None): return []
 
     def upsert_media(self, record):
         self.media.append(record)

@@ -107,7 +107,7 @@ class _Db:
     def get_movies_missing_rt_score(self, today):
         return []
 
-    def get_returning_series(self, limit=None):
+    def get_followed_shows(self, today=None):
         return []
 
 

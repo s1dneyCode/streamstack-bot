@@ -212,6 +212,14 @@ _RT_RETRY_LIMIT = int(os.environ.get("RT_RETRY_LIMIT", 1000))
 
 _PRE_RELEASE_STATUSES = frozenset({'In Production', 'Post Production', 'Planned', 'Rumored'})
 
+# B5.23: the shows bot/episodes.py follows (get_followed_shows). Every show with
+# one of these statuses; and one with an ENDED status whose last season is
+# recent: a season dated in the last ENDED_RECENT_DAYS days.
+FOLLOWED_STATUSES = ("Returning Series", "In Production", "Planned", "Pilot")
+ENDED_STATUSES = ("Ended", "Canceled")
+ENDED_RECENT_DAYS = 180
+FOLLOWED_SHOW_COLUMNS = "id, tmdb_id, title, status, popularity, enriched_at, runtime"
+
 ALLOWED_PROVIDERS = frozenset({
     'Netflix', 'Netflix Standard with Ads',
     'Amazon Prime Video', 'Amazon Prime Video with Ads',
@@ -2054,46 +2062,96 @@ class SupabaseClient:
         print(f"[Supabase] Found {len(rows)} movies without imdb_id.")
         return rows
 
-    def get_returning_series(self, limit: int) -> list[dict]:
-        """
-        Return up to *limit* rows (id, tmdb_id, title) for TV shows whose
-        status is 'Returning Series' — the candidate set for main.py's
-        Step 14 new-season check.
+    # ------------------------------------------------------------------
+    # The shows bot/episodes.py follows (B5.23): who, their seasons, the
+    # episodes of a season, and the one season update. Every read raises on
+    # failure: a half-read set never passes for a whole one.
+    # ------------------------------------------------------------------
 
-        Paginated in 1000-row .range() chunks, same as
-        get_movies_without_imdb_id above. A single .execute() would be
-        silently capped at PostgREST's ~1000-row response limit, which had
-        been starving every returning series past the first 1000 of ever
-        being checked for a new season.
+    def _pages_by_id(self, table: str, columns: str, narrow, page_size: int = 1000) -> list[dict]:
+        """
+        Every row of *table* that *narrow* (a function of the query) keeps,
+        read in keyset pages of *page_size* by id, never a slice: a set past
+        PostgREST's max-rows is read whole. *columns* must hold id. A failed
+        page raises.
         """
         rows: list[dict] = []
-        page_size = 1000
-        offset = 0
-
-        while len(rows) < limit:
-            want = min(page_size, limit - len(rows))
-            try:
-                response = (
-                    self.client.table("media")
-                    .select("id, tmdb_id, title")
-                    .eq("media_type", "tv")
-                    .eq("status", "Returning Series")
-                    .order("id")
-                    .range(offset, offset + want - 1)
-                    .execute()
-                )
-            except Exception as exc:
-                print(f"[Supabase] Error fetching returning series at offset {offset}: {exc}")
-                break
-
-            batch = response.data or []
+        after = None
+        while True:
+            query = narrow(self.client.table(table).select(columns))
+            if after is not None:
+                query = query.gt("id", after)
+            batch = query.order("id").limit(page_size).execute().data or []
             rows.extend(batch)
-            if len(batch) < want:
-                break
-            offset += len(batch)
+            if len(batch) < page_size:
+                return rows
+            after = batch[-1]["id"]
 
-        print(f"[Supabase] Found {len(rows)} returning series.")
-        return rows
+    def get_followed_shows(self, today: date) -> list[dict]:
+        """
+        The shows bot/episodes.py follows, each once, the most popular first
+        (popularity, highest first, then id): tv rows with tmdb_missing_at
+        null whose status is one of FOLLOWED_STATUSES, and those whose status
+        is one of ENDED_STATUSES with a season dated in the last
+        ENDED_RECENT_DAYS days, from that many days before *today* to *today*
+        (a miniseries ends before we complete it). Each row:
+        FOLLOWED_SHOW_COLUMNS.
+
+        Replaces get_returning_series (B5.23), which took the first 5,000
+        Returning Series by id and left the rest unasked. The first set comes
+        in keyset pages of 1,000, the recent seasons too, and the Ended or
+        Canceled rows by id, 100 a read. Raises on any failed read.
+        """
+        shows: dict = {}
+        for row in self._pages_by_id(
+                "media", FOLLOWED_SHOW_COLUMNS,
+                lambda q: q.eq("media_type", "tv").is_("tmdb_missing_at", "null").in_("status",
+                                                                                     list(FOLLOWED_STATUSES))):
+            shows[row["id"]] = row
+        cutoff = (today - timedelta(days=ENDED_RECENT_DAYS)).isoformat()
+        recent = {row["media_id"] for row in self._pages_by_id(
+            "media_seasons", "id, media_id", lambda q: q.gte("air_date", cutoff).lte("air_date", today.isoformat()))}
+        ended = sorted(recent - shows.keys())
+        for start in range(0, len(ended), 100):
+            rows = (self.client.table("media").select(FOLLOWED_SHOW_COLUMNS)
+                    .in_("id", ended[start:start + 100]).eq("media_type", "tv")
+                    .is_("tmdb_missing_at", "null").in_("status", list(ENDED_STATUSES))
+                    .execute().data or [])
+            for row in rows:
+                shows[row["id"]] = row
+        return sorted(shows.values(), key=lambda row: (-(row.get("popularity") or 0.0), row["id"]))
+
+    def get_show_seasons(self, media_ids: list) -> dict:
+        """
+        {media_id: [season, ...]} for *media_ids* (every id a key, [] when it
+        has none), each season id, media_id, season_number, name,
+        episode_count and air_date, in keyset pages. Raises on failure: a
+        failed read must never pass for shows without seasons (B5.23).
+        """
+        seasons: dict = {media_id: [] for media_id in media_ids}
+        for row in self._pages_by_id("media_seasons", "id, media_id, season_number, name, episode_count, air_date",
+                                     lambda q: q.in_("media_id", list(media_ids))):
+            seasons.setdefault(row["media_id"], []).append(row)
+        return seasons
+
+    def get_stored_episodes(self, season_id: str) -> dict:
+        """
+        {episode_number: row} of one season's media_episodes rows (id,
+        episode_number, name, runtime, air_date), in keyset pages. Raises on
+        failure (B5.23).
+        """
+        return {row["episode_number"]: row
+                for row in self._pages_by_id("media_episodes", "id, episode_number, name, runtime, air_date",
+                                             lambda q: q.eq("season_id", season_id))}
+
+    def update_season(self, season_id: str, fields: dict) -> None:
+        """
+        One UPDATE of a media_seasons row by id with *fields* (name, air_date
+        and episode_count are the ones bot/episodes.py sends). Never
+        upsert_seasons for a season we have: its payload carries poster_url
+        and would empty it (B5.23). Raises on failure.
+        """
+        self.client.table("media_seasons").update(dict(fields)).eq("id", season_id).execute()
 
     def get_existing_tmdb_ids(self) -> set[int]:
         """

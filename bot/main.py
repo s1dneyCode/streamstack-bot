@@ -32,6 +32,9 @@ from .supabase_client import (SupabaseClient, compute_popularity_score, _PRE_REL
 from .filters import ALLOWED_LANGUAGES
 from .migrate_images import poster_basename, refresh_poster
 from .logo_luminance import luminance_for_logo
+from .episodes import NIGHTLY_BUDGET_MIN as EPISODES_BUDGET_MIN, empty_stats as empty_episode_stats
+from .episodes import episodes_line, follow_shows
+from .utils import redact_query
 
 
 def load_env() -> dict[str, str]:
@@ -728,279 +731,24 @@ def main() -> None:
 
     # is_in_theatres is now managed by daily_verify.py (runs at 8am UTC)
 
-    # Run-scoped memo for Steps 14/17/17b below. Deliberately NOT wrapped in
-    # its own try/except: on failure the assignment never completes, so the
-    # id stays absent from the cache, the exception propagates to the
-    # calling step's existing per-show handler exactly as a bare
-    # tmdb.get_seasons() would, and a later step re-attempts the fetch. A
-    # successful empty list IS cached — that's the same value each step
-    # would have gotten independently.
-    season_cache: dict[int, list] = {}
-
-    def get_seasons_once(tmdb_id: int) -> list:
-        """Fetch a show's TMDB season list at most once per run. Steps 14/17/17b
-        all need it; a Returning+streamable show otherwise hits /tv/{id} 3×."""
-        if tmdb_id not in season_cache:
-            season_cache[tmdb_id] = tmdb.get_seasons(tmdb_id=tmdb_id)
-        return season_cache[tmdb_id]
-
     # ------------------------------------------------------------------ #
-    # Step 14 — Check for new seasons on Returning Series                 #
+    # Step 14 — Follow the shows: new seasons, episodes and dates (B5.23)  #
     # ------------------------------------------------------------------ #
-    print("\n[BOT] Step 14: Checking for new seasons on Returning Series...")
-
-    # Paginated (see get_returning_series) — a single .execute() here was
-    # silently capped at PostgREST's ~1000-row limit, so every returning
-    # series past the first 1000 never got checked for a new season.
-    MAX_SEASON_CHECKS = int(os.environ.get("MAX_SEASON_CHECKS", "5000"))
-    returning_for_seasons = db.get_returning_series(limit=MAX_SEASON_CHECKS)
-    if len(returning_for_seasons) == MAX_SEASON_CHECKS:
-        print(
-            f"[BOT] Step 14: hit MAX_SEASON_CHECKS ceiling ({MAX_SEASON_CHECKS}) — "
-            "there may be more returning series than were checked this run; "
-            "raise MAX_SEASON_CHECKS if this persists."
-        )
-
-    step14_shows_updated = 0
-    step14_new_seasons   = 0
-    step14_new_episodes  = 0
-    step14_errors        = 0
-
-    for show in returning_for_seasons:
-        media_id = show["id"]
-        tmdb_id  = show["tmdb_id"]
-        title    = show["title"]
-
-        # Whole per-show body (fetch + writes) isolated — one show's
-        # exception (e.g. a season TMDB no longer has) must not abort the
-        # rest of the run.
-        try:
-            tmdb_seasons = get_seasons_once(tmdb_id)
-            if not tmdb_seasons:
-                continue
-
-            tmdb_season_numbers = {s["season_number"] for s in tmdb_seasons}
-
-            stored = (
-                db.client.table("media_seasons")
-                .select("season_number")
-                .eq("media_id", media_id)
-                .execute()
-                .data or []
-            )
-            stored_season_numbers = {r["season_number"] for r in stored}
-            new_season_numbers    = tmdb_season_numbers - stored_season_numbers
-
-            if not new_season_numbers:
-                continue
-
-            new_seasons_data = [s for s in tmdb_seasons if s["season_number"] in new_season_numbers]
-            season_rows      = db.upsert_seasons(media_id=media_id, seasons=new_seasons_data)
-            season_map       = {r["season_number"]: r["id"] for r in season_rows}
-
-            eps_inserted = 0
-            for s in new_seasons_data:
-                season_id = season_map.get(s["season_number"])
-                if not season_id:
-                    continue
-                # Per-season isolation too — one bad season (e.g. a 404 on
-                # its episode list) shouldn't skip this show's other new
-                # seasons.
-                try:
-                    _, episodes = tmdb.get_season_episodes(tmdb_id=tmdb_id, season_number=s["season_number"])
-                    eps_inserted += db.upsert_episodes(season_id=season_id, episodes=episodes)
-                except Exception as exc:
-                    print(f"[BOT] Step 14 {title} season {s['season_number']}: failed — {exc}")
-                    step14_errors += 1
-
-            step14_shows_updated += 1
-            step14_new_seasons   += len(new_seasons_data)
-            step14_new_episodes  += eps_inserted
-            print(f"[BOT] Step 14 {title}: {len(new_seasons_data)} new season(s), {eps_inserted} episodes")
-        except Exception as exc:
-            print(f"[BOT] Step 14 {title}: failed — {exc}")
-            step14_errors += 1
-
-    print(
-        f"[BOT] Step 14 done. {step14_shows_updated} shows updated, {step14_new_seasons} new seasons, "
-        f"{step14_new_episodes} new episodes, {step14_errors} errors."
-    )
-
-    # ------------------------------------------------------------------ #
-    # Step 17 — Refresh upcoming episode air dates for active series      #
-    # ------------------------------------------------------------------ #
-    print("\n[BOT] Step 17: Refreshing episode air dates for active series...")
-
-    # Fetch active TV shows: Returning Series + currently streamable (deduplicated)
-    returning_series = (
-        db.client.table("media")
-        .select("id, tmdb_id, title")
-        .eq("media_type", "tv")
-        .eq("status", "Returning Series")
-        .execute()
-        .data or []
-    )
-    streamable_tv = (
-        db.client.table("media")
-        .select("id, tmdb_id, title")
-        .eq("media_type", "tv")
-        .eq("is_streamable_now", True)
-        .execute()
-        .data or []
-    )
-
-    seen_active: set[str] = set()
-    active_series: list[dict] = []
-    for show in returning_series + streamable_tv:
-        if show["id"] not in seen_active:
-            seen_active.add(show["id"])
-            active_series.append(show)
-
-    active_series = active_series[:50]
-    print(f"[BOT] Step 17: {len(active_series)} active series queued.")
-
-    step17_series   = 0
-    step17_episodes = 0
-    step17_errors   = 0
-
-    for show in active_series:
-        media_id = show["id"]
-        tmdb_id  = show["tmdb_id"]
-        title    = show["title"]
-
-        # Whole per-show body (fetch + writes) isolated — one show's
-        # exception must not abort the rest of the run.
-        try:
-            # Find the latest season stored in our DB for this show
-            latest = (
-                db.client.table("media_seasons")
-                .select("id, season_number")
-                .eq("media_id", media_id)
-                .order("season_number", desc=True)
-                .limit(1)
-                .execute()
-                .data
-            )
-            if not latest:
-                continue
-
-            season_id     = latest[0]["id"]
-            season_number = latest[0]["season_number"]
-
-            # Confirm this season still exists on TMDB before fetching its
-            # episodes — our stored "latest" season number can go stale
-            # (renumbered/removed seasons) and 404 on the season
-            # sub-resource even though the show itself is still valid, per
-            # TMDB's own current listing rather than blindly trusting what
-            # we last stored.
-            tmdb_seasons = get_seasons_once(tmdb_id)
-            if not any(s["season_number"] == season_number for s in tmdb_seasons):
-                continue
-
-            # Index current episodes by episode_number for fast lookup
-            current_eps: dict[int, dict] = {
-                row["episode_number"]: row
-                for row in (
-                    db.client.table("media_episodes")
-                    .select("id, episode_number, air_date")
-                    .eq("season_id", season_id)
-                    .execute()
-                    .data or []
-                )
-            }
-
-            _, fresh_eps = tmdb.get_season_episodes(tmdb_id=tmdb_id, season_number=season_number)
-
-            updated = 0
-            for ep in fresh_eps:
-                ep_num   = ep.get("episode_number")
-                new_date = ep.get("air_date")
-                existing = current_eps.get(ep_num)
-
-                if existing is None:
-                    db.upsert_episodes(season_id=season_id, episodes=[ep])
-                    updated += 1
-                elif existing["air_date"] != new_date:
-                    db.client.table("media_episodes").update({"air_date": new_date}).eq("id", existing["id"]).execute()
-                    updated += 1
-
-            step17_episodes += updated
-            step17_series   += 1
-            if updated:
-                print(f"[BOT] Step 17 {title}: {updated} episode date(s) refreshed (season {season_number})")
-        except Exception as exc:
-            print(f"[BOT] Step 17 {title}: failed — {exc}")
-            step17_errors += 1
-
-    print(f"[BOT] Step 17 done. {step17_series} series processed, {step17_episodes} episode dates updated, {step17_errors} errors.")
-
-    # ------------------------------------------------------------------ #
-    # Step 17b — Insert new episodes for active series                    #
-    # ------------------------------------------------------------------ #
-    print("\n[BOT] Step 17b: Checking for new episodes on active series...")
-
-    # Reuse active_series (Returning Series + streamable, deduped, capped at 50)
-    step17b_checked  = 0
-    step17b_episodes = 0
-    step17b_errors   = 0
-
-    for show in active_series:
-        media_id = show["id"]
-        tmdb_id  = show["tmdb_id"]
-        title    = show["title"]
-
-        # Whole per-show body (fetch + writes) isolated — one show's
-        # exception must not abort the rest of the run.
-        try:
-            # Find the latest season stored in our DB for this show
-            latest = (
-                db.client.table("media_seasons")
-                .select("id, season_number")
-                .eq("media_id", media_id)
-                .order("season_number", desc=True)
-                .limit(1)
-                .execute()
-                .data
-            )
-            if not latest:
-                continue
-
-            season_id     = latest[0]["id"]
-            season_number = latest[0]["season_number"]
-            step17b_checked += 1
-
-            tmdb_seasons = get_seasons_once(tmdb_id)
-            tmdb_season = next((s for s in tmdb_seasons if s["season_number"] == season_number), None)
-            if not tmdb_season:
-                continue
-
-            tmdb_episode_count = tmdb_season.get("episode_count") or 0
-
-            stored_eps = (
-                db.client.table("media_episodes")
-                .select("episode_number")
-                .eq("season_id", season_id)
-                .execute()
-                .data or []
-            )
-
-            if tmdb_episode_count <= len(stored_eps):
-                continue
-
-            _, fresh_eps = tmdb.get_season_episodes(tmdb_id=tmdb_id, season_number=season_number)
-
-            existing_nums = {row["episode_number"] for row in stored_eps}
-            new_eps = [ep for ep in fresh_eps if ep.get("episode_number") not in existing_nums]
-
-            if new_eps:
-                n = db.upsert_episodes(season_id=season_id, episodes=new_eps)
-                step17b_episodes += n
-                print(f"[BOT] Step 17b {title}: {n} new episode(s) inserted (season {season_number})")
-        except Exception as exc:
-            print(f"[BOT] Step 17b {title}: failed — {exc}")
-            step17b_errors += 1
-
-    print(f"[BOT] Step 17b done. {step17b_checked} series checked, {step17b_episodes} new episodes inserted, {step17b_errors} errors.")
+    # bot/episodes.py, one implementation with the Backfills job `episodes`:
+    # every show that can have something new, the most popular first, one
+    # detail request each, and a season's answer only when the season is new,
+    # its count or date moved, or it is on air.
+    # It replaced Steps 14, 17 and 17b, which reached few shows: 17 and 17b
+    # took 50 of a read with no order, and 14 asked only the first 5,000
+    # returning shows, and only for season numbers we lacked. It never ends
+    # the run: its errors go into the SUMMARY's, and its line follows it.
+    print("\n[BOT] Step 14: Following the shows (new seasons, episodes and dates)...")
+    try:
+        episode_stats = follow_shows(db, tmdb, today, budget_min=EPISODES_BUDGET_MIN, clock=time.monotonic,
+                                     prefix="[BOT]")
+    except Exception as exc:
+        print(f"[BOT] Step 14: failed — {redact_query(str(exc)) or type(exc).__name__}")
+        episode_stats = {**empty_episode_stats(), "errors": 1}
 
     # Last write of the run: every media row above has landed, so the views
     # are rebuilt from a complete picture rather than a half-ingested one.
@@ -1013,7 +761,7 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     total_errors = (
         step9_failed + step10_errors + step11_errors
-        + step11b_errors + step14_errors + step17_errors + step17b_errors
+        + step11b_errors + episode_stats["errors"]
     )
     print(
         f"\n[BOT] SUMMARY discovered={len(combined)} new_inserted={step9_inserted} "
@@ -1033,6 +781,8 @@ def main() -> None:
     print(empty_providers.line())
     # B5.15: the countries' counts, on a line of their own for the same reason.
     print(f"[BOT] COUNTRIES country_rows={country['country_rows']} country_errors={country['country_errors']}")
+    # B5.23: Step 14's counts (bot/episodes.py), on a line of their own for the same reason.
+    print(episodes_line("[BOT]", episode_stats))
 
 
 # The end-of-run refresh, of the nightly bot and, since B5.13, of the
