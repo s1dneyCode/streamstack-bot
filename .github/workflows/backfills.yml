@@ -615,7 +615,7 @@ jobs:
 
   refresh-renamed-providers:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     if: github.event.inputs.job == 'renamed-providers'
     steps:
       - uses: actions/checkout@v4

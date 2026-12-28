@@ -50,7 +50,7 @@ DENIED = APIError({"code": "42501", "message": "permission denied for function e
 class _FakeQuery:
     """A table chain (the per-title steps): records every call, answers on execute()."""
 
-    METHODS = {"select", "eq", "is_", "limit", "order", "update", "range"}
+    METHODS = {"select", "eq", "is_", "limit", "order", "update", "range", "in_"}
 
     def __init__(self, db: "_FakeSupabase", table: str):
         self._db = db

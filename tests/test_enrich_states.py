@@ -30,7 +30,7 @@ FAKE_ENV = {
 
 
 class _FakeQuery:
-    METHODS = {"select", "eq", "is_", "limit", "order", "update", "range"}
+    METHODS = {"select", "eq", "is_", "limit", "order", "update", "range", "in_"}
 
     def __init__(self, client: "_FakeClient", table: str):
         self._client = client
@@ -145,12 +145,14 @@ class StatesStreamableTest(unittest.TestCase):
         self.assertEqual(_states_updated(out), 1)
         self.assertIn("[ENRICH]   state: streamable=True\n", out)
         # The write targets this row, and the probe asks about this row in
-        # any region and of any kind (no region or monetization filter).
+        # the countries the app shows (B5.24; in any region until then) and
+        # of any kind (no monetization filter).
         write = next(q for q in client.executed
                      if q.table == "media" and q.op("update") and "is_streamable_now" in q.op("update")[1][0])
         self.assertEqual(write.op("eq"), ("eq", ("id", "row-1"), {}))
         probe = next(q for q in client.executed if q.table == "streaming_availability")
         self.assertEqual(probe.ops, [("select", ("media_id",), {}), ("eq", ("media_id", "row-1"), {}),
+                                     ("in_", ("region", ["US", "MX", "BR", "AR", "CL", "CO", "PE", "ES"]), {}),
                                      ("limit", (1,), {})])
 
     def test_the_streamable_rule_is_unchanged(self):

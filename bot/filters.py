@@ -123,6 +123,11 @@ _DOOR_SPAM_TITLE = re.compile(
 # new countries (GB to AU); read here, those ten would let in titles nobody
 # asked for, known only in Britain or Germany, so the door keeps the eight it
 # was decided with on 14/12 and its answers do not change.
+# Since B5.24 it also decides what "streamable" counts: the enrichment's
+# States step and backfill_states.py set is_streamable_now only from a
+# streaming_availability row in one of these countries, the ones the app
+# shows, so a row in a country it does not show yet makes no title
+# streamable. Both import this tuple; nothing copies it.
 DOOR_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
 
 # The provider kinds that count: a subscription, a rental or a purchase.

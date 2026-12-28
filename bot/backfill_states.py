@@ -1,7 +1,10 @@
 """
 Backfill: recompute is_streamable_now for every title, one update for each
 row whose flags differ. A title is streamable when it has ANY
-streaming_availability row (any region, rent and buy included).
+streaming_availability row, rent and buy included, in one of
+filters.DOOR_REGIONS, the countries the app shows (B5.24; any country until
+then: since B5.22 the writers keep eighteen, and a row in a country the app
+does not show yet must not make a title streamable).
 
 What each mode writes today:
   --skip-theatres   is_streamable_now only; is_in_theatres is left as it is.
@@ -26,6 +29,8 @@ import os
 import sys
 
 from supabase import create_client
+
+from .filters import DOOR_REGIONS
 
 
 def load_env() -> dict[str, str]:
@@ -82,8 +87,10 @@ def main() -> None:
     db = create_client(config["SUPABASE_URL"], config["SUPABASE_KEY"])
 
     # Fetch all distinct media_ids that have at least one streaming provider
+    # in a country the app shows (B5.24)
     print("[STATES] Fetching streaming_availability...")
-    sa_rows = fetch_paginated(db, "streaming_availability", "media_id")
+    sa_rows = fetch_paginated(db, "streaming_availability", "media_id",
+                              filters=[("in_", ("region", list(DOOR_REGIONS)))])
     streaming_ids: set[int] = {row["media_id"] for row in sa_rows}
     print(f"[STATES] {len(streaming_ids)} titles have streaming providers.")
 

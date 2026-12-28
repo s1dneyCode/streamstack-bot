@@ -64,7 +64,10 @@ Steps per title (in order):
                        SUMMARY), never the row's
   7. Runtime       — fetch runtime minutes (movies only, skipped if already set)
   8. Genres         — fill genres array (skipped if already set)
-  9. States         — update is_streamable_now (always runs, no API call); never writes
+  9. States         — update is_streamable_now (always runs, no API call): true when
+                       the title has a streaming_availability row of any kind in
+                       one of filters.DOOR_REGIONS, the countries the app shows
+                       (B5.24; any country until then). Never writes
                        is_in_theatres since B3.1 — daily_verify.py owns it (this line used
                        to say "update is_in_theatres / is_streamable_now")
 
@@ -96,6 +99,7 @@ import httpx  # supabase's own transport (installed with it): its errors are the
 import requests
 
 from .tmdb import TmdbClient, has_translations, regional_append
+from .filters import DOOR_REGIONS
 from .supabase_client import (SupabaseClient, country_failure, regional_failure, translation_failure,
                               write_regional_info, write_title_countries, write_title_translations)
 from .migrate_images import migrate_poster, migrate_carousel, download_image
@@ -621,6 +625,7 @@ def main() -> None:
                 db.client.table("streaming_availability")
                 .select("media_id")
                 .eq("media_id", media_id)
+                .in_("region", list(DOOR_REGIONS))
                 .limit(1)
                 .execute()
             )

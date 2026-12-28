@@ -54,16 +54,19 @@ WHAT IT WRITES, for the ten only (the eight have their own writers):
 INSERT ONLY: it never deletes a row, never writes is_streamable_now, and never
 stamps streaming_last_checked.
 
-WHAT READS THE ROWS (not this order's to change): a row of the ten counts
-wherever a reader ignores the country, as a row of the eight already does.
+WHAT READS THE ROWS: a row of the ten counts wherever a reader ignores the
+country, as a row of the eight already does.
   - The provider writers set is_streamable_now from the US subscription only.
-  - The enrichment's States step and backfill_states.py set it from any row,
-    in any region.
+  - The enrichment's States step and backfill_states.py set it only from a row
+    in one of filters.DOOR_REGIONS, the countries the app shows (B5.24; from
+    any row, in any country, until then), so a row of the ten makes no title
+    streamable.
   - The server keeps has_flatrate and has_rent_buy from every row, and the
-    catalogue's floor and the enrichment's queue read them.
-So a title whose only platform is in one of the ten can become streamable, or
-reach the floor, once its rows land, before the app shows the ten. The door
-(filters.DOOR_REGIONS) decides only which new titles come in.
+    catalogue's floor and the enrichment's queue read them. That half is the
+    server's, not the bot's.
+So a title whose only platform is in one of the ten does not become
+streamable when its rows land; whether it reaches the floor is the server's
+half. The door (filters.DOOR_REGIONS) decides only which new titles come in.
 
 THE TRAP: upsert_streaming_availability prints a failed write and goes on, so
 the cursor would pass a title whose rows never landed. It also prints a line

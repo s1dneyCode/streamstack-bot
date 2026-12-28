@@ -392,7 +392,7 @@ class DiscoverAndJobTest(unittest.TestCase):
         self.assertEqual(options[-2:], ["renamed-providers", "mixed-titles"])
         job = _job(text, "refresh-renamed-providers")
         self.assertIn("    if: github.event.inputs.job == 'renamed-providers'\n", job)
-        self.assertRegex(job, r"(?m)^    timeout-minutes: 60$")
+        self.assertRegex(job, r"(?m)^    timeout-minutes: 180$")
         self.assertRegex(job, r"(?m)^          python-version: '3\.11'$")
         self.assertEqual(re.findall(r"(?m)^\s+run: (.+)$", job), ["pip install -r requirements.txt", RUN_LINE])
         self.assertIsNotNone(importlib.util.find_spec(RUN_LINE.split(" -m ", 1)[1]))

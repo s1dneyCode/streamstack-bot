@@ -52,7 +52,7 @@ class _FakeQuery:
 
     # Only the builder methods these scripts use: a misspelt or nonexistent
     # PostgREST method fails here as it would against supabase-py.
-    METHODS = {"select", "eq", "is_", "range", "limit", "order", "update"}
+    METHODS = {"select", "eq", "is_", "range", "limit", "order", "update", "in_"}
 
     def __getattr__(self, name):
         if name not in self.METHODS:
