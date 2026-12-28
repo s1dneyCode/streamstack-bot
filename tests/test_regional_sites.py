@@ -43,20 +43,20 @@ FAKE_ENV = {"TMDB_API_KEY": "fake-tmdb-key", "OMDB_API_KEY": "fake-omdb-key",
 T = "T00:00:00.000Z"
 
 # A movie's /release_dates: the eight keep US 1, US 3, US 4 and MX 3 (four date rows)
-# and US PG-13, MX B (two certifications); FR is not one of the eight.
+# and US PG-13, MX B (two certifications); JP is not a curated region.
 MOVIE_DATES = {"results": [
     {"iso_3166_1": "US", "release_dates": [
         {"certification": "", "release_date": "2021-09-03" + T, "type": 1},
         {"certification": "PG-13", "release_date": "2021-10-22" + T, "type": 3},
         {"certification": "PG-13", "release_date": "2021-10-22" + T, "type": 4}]},
     {"iso_3166_1": "MX", "release_dates": [{"certification": "B", "release_date": "2021-10-21" + T, "type": 3}]},
-    {"iso_3166_1": "FR", "release_dates": [{"certification": "12", "release_date": "2021-09-15" + T, "type": 3}]},
+    {"iso_3166_1": "JP", "release_dates": [{"certification": "12", "release_date": "2021-09-15" + T, "type": 3}]},
 ]}
 MOVIE_DATE_ROWS = {("US", 1, "2021-09-03"), ("US", 3, "2021-10-22"), ("US", 4, "2021-10-22"), ("MX", 3, "2021-10-21")}
 MOVIE_CERT_ROWS = {("US", "PG-13"), ("MX", "B")}
-# A show's /content_ratings: two certifications, no release dates; DE is not one of the eight.
+# A show's /content_ratings: two certifications, no release dates; NZ is not a curated region.
 SHOW_RATINGS = {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}, {"iso_3166_1": "BR", "rating": "16"},
-                            {"iso_3166_1": "DE", "rating": "16"}]}
+                            {"iso_3166_1": "NZ", "rating": "16"}]}
 SHOW_CERT_ROWS = {("US", "TV-MA"), ("BR", "16")}
 
 LISTS = ("get_now_playing_movies", "get_trending_movies", "get_on_air_tv", "get_trending_tv",

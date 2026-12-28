@@ -187,7 +187,8 @@ import httpx  # supabase's own transport (installed with it): its errors are the
 
 from supabase import create_client, Client
 
-from .tmdb import COUNTRY_KEYS, regional_certifications, regional_release_dates, title_countries, title_translations
+from .tmdb import (COUNTRY_KEYS, CURATED_REGIONS, regional_certifications, regional_release_dates, title_countries,
+                   title_translations)
 
 _BAYES_M = 500    # minimum votes threshold
 _BAYES_C = 72.07  # global mean score
@@ -249,7 +250,7 @@ def count_dropped_providers(providers: dict, dropped: dict) -> None:
     because ALLOWED_PROVIDERS does not carry it (B5.14). *providers* is
     TmdbClient.get_watch_providers' shape, {region: {kind: [name, ...]}}, as
     it stands BEFORE the writer's filter. A name counts once for each list it
-    is left out of (one title, one country of the eight, one kind), so a count
+    is left out of (one title, one country, one kind), so a count
     is the number of streaming_availability rows the name would have given had
     the set carried it. A name the set carries, whole, is never counted. Every
     writer calls it beside its own filter: the nightly's Steps 9 and 10,
@@ -410,17 +411,20 @@ def is_missing_table(exc: BaseException) -> bool:
 
 
 def write_regional_info(db, media_id: str, media_type: str, payload: dict | None,
-                        counts: dict | None = None) -> tuple[int, int]:
+                        counts: dict | None = None,
+                        regions: tuple[str, ...] = CURATED_REGIONS) -> tuple[int, int]:
     """
-    One title's release dates and certifications for the eight countries
-    (B5.11) — the one call of the four sites (the nightly's Steps 9 and 10,
-    sync_changes' refresh, the enrichment) and of backfill_regions.py.
+    One title's release dates and certifications for the countries of
+    *regions* (B5.11; tmdb.CURATED_REGIONS unless a caller narrows it) — the
+    one call of the four sites (the nightly's Steps 9 and 10, sync_changes'
+    refresh, the enrichment), of backfill_regions.py and, since B5.22, of
+    backfill_more_countries.py, which passes its ten new countries.
 
     *payload* is TMDb's release_dates (a movie) or content_ratings (a show),
     standalone or appended to a detail call: tmdb.regional_release_dates and
     tmdb.regional_certifications parse it, *db*'s upsert_release_dates and
     upsert_certifications write it. A table with nothing to write is not
-    called, so a payload with nothing for the eight makes no request.
+    called, so a payload with nothing for those countries makes no request.
     *media_id* is media.id, the uuid (as text — the older writers' `int`
     hints notwithstanding). Returns (release-date rows, certification rows).
     A failed write raises: the caller prints one line (regional_failure) and
@@ -430,8 +434,8 @@ def write_regional_info(db, media_id: str, media_type: str, payload: dict | None
     release_date_rows and certification_rows — so a SUMMARY counts the dates
     that landed before the certifications failed (B5.11 · 0b).
     """
-    dates = regional_release_dates(payload)
-    certifications = regional_certifications(payload, media_type)
+    dates = regional_release_dates(payload, regions=regions)
+    certifications = regional_certifications(payload, media_type, regions=regions)
     counts = counts if counts is not None else {}
     date_rows = db.upsert_release_dates(media_id, dates) if dates else 0
     counts["release_date_rows"] = counts.get("release_date_rows", 0) + date_rows
@@ -877,6 +881,36 @@ class SupabaseClient:
 
         except Exception as exc:
             print(f"[Supabase] Error upserting streaming availability for media_id={media_id}: {exc}")
+
+    def insert_streaming_rows(self, media_id: str, providers: dict[str, dict[str, list[str]]] | None) -> int:
+        """
+        Insert one title's streaming_availability rows that do not exist yet
+        (B5.22, for backfill_more_countries.py): the rows
+        upsert_streaming_availability builds from *providers*
+        (TmdbClient.get_watch_providers' shape, already filtered by the
+        caller), into the same table on the same conflict key with
+        ignore_duplicates=True, so a row that exists — its first_seen_at
+        included — is never touched, and first_seen_at is left to its DEFAULT.
+        Never a delete, never an update.
+
+        Returns the rows sent; with none it makes no request. Unlike
+        upsert_streaming_availability it prints nothing and RAISES on failure,
+        so a walk's cursor never passes a title whose rows did not land.
+        """
+        rows = [
+            {"media_id": media_id, "provider_name": name, "region": region, "monetization_type": kind}
+            for region, kinds in (providers or {}).items()
+            for kind, names in (kinds or {}).items()
+            for name in names
+        ]
+        if not rows:
+            return 0
+        self.client.table("streaming_availability").upsert(
+            rows,
+            on_conflict="media_id,provider_name,region,monetization_type",
+            ignore_duplicates=True,
+        ).execute()
+        return len(rows)
 
     def sync_streaming_providers(self, media_id: int, providers: dict[str, dict[str, list[str]]]) -> None:
         """

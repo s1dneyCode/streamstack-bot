@@ -161,9 +161,11 @@ def _writes(store, since=0):
 
 def _main(store, tmdb, db=None):
     db, out, code = db or _Db(store), io.StringIO(), 0
+    # B5.22: the script asks every id of PROVIDER_NAME_BY_ID, and this fake TMDB lists nothing under 531.
     with mock.patch.dict(os.environ, ENV, clear=True), \
             mock.patch.object(mod, "SupabaseClient", lambda **kw: db), \
             mock.patch.object(mod, "TmdbClient", lambda **kw: tmdb), \
+            mock.patch.object(mod, "PROVIDER_NAME_BY_ID", {350: "Apple TV Plus"}), \
             contextlib.redirect_stdout(out):
         try:
             mod.main()
@@ -231,7 +233,7 @@ class RefreshScriptTest(unittest.TestCase):
         at = next(i for i, line in enumerate(lines) if line.startswith("[RENAMED] SUMMARY "))
         self.assertEqual(lines[at + 1], '[RENAMED] DROPPED_PROVIDERS distinct=1 "Apple TV Amazon Channel"=1')
 
-        # Every country of the eight asked, for both types, under provider 350.
+        # Every country of CURATED_REGIONS asked, for both types, under provider 350.
         asked = {(path, p["with_watch_providers"], p["watch_region"]) for path, p in tmdb.asked
                  if path.startswith("/discover/")}
         self.assertEqual(asked, {(f"/discover/{t}", 350, r) for t in ("movie", "tv") for r in CURATED_REGIONS})

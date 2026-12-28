@@ -99,10 +99,10 @@ class TheNamesTest(unittest.TestCase):
 class NightlyTest(unittest.TestCase):
 
     def test_s1_the_names_steps_9_and_10_dropped_are_on_the_line_with_their_counts(self):
-        # Step 9: Globoplay once (the US subscription; France is not one of the eight), Claro video twice
+        # Step 9: Globoplay once (the US subscription; Japan is not a curated region), Claro video twice
         # (Mexico's rent and buy). Step 10: Claro video once more (Brazil).
         new = _providers(US=[("flatrate", "Netflix"), ("flatrate", OTHER)], MX=[("rent", NOT_CARRIED),
-                         ("buy", NOT_CARRIED)], FR=[("flatrate", OTHER)])
+                         ("buy", NOT_CARRIED)], JP=[("flatrate", OTHER)])
         old = _providers(BR=[("flatrate", NOT_CARRIED)], US=[("buy", "Amazon Video")])
         db, tmdb, out = _nightly(new=new, old=old)
 

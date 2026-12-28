@@ -42,10 +42,20 @@ _RETRY_AFTER_MAX_SECONDS = 300.0
 # response already contains every country in one call, so adding a region
 # here costs zero extra API requests — it's just which of the already-fetched
 # countries we bother to parse out.
-CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
-# Since B5.11 the same eight are the countries whose release dates and
+CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
+                   "GB", "IE", "FR", "DE", "IT", "PT", "NL", "SA", "CA", "AU")
+# Since B5.11 the same countries are the ones whose release dates and
 # certifications are kept (regional_release_dates, regional_certifications):
-# one constant, no second list.
+# one constant, no second list. B5.22 added the last ten, GB to AU (testers
+# asked for more countries): every site that writes providers, dates or
+# ratings follows by itself, and bot/backfill_more_countries.py fills the ten
+# for the titles already in the catalogue. A detail call asks nothing more for
+# them; bot/refresh_renamed_providers.py, which walks a discover per country,
+# walks ten more. The app shows them later (version 68). The catalogue's door
+# does NOT read this constant: it keeps its own eight (filters.DOOR_REGIONS),
+# so a title known only in one of the ten does not come in through it. Readers
+# that ignore the country (the States rule, the server's has_flatrate) do count
+# the ten's rows: backfill_more_countries.py's docstring says which.
 
 # B5.21: the name the app knows for a provider TMDB renamed, by its
 # provider_id. TMDB renamed Apple's subscription, id 350, from "Apple TV Plus"
@@ -58,7 +68,11 @@ CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
 # turn a rental into a subscription. bot/refresh_renamed_providers.py, launched
 # by hand, writes again the providers of the titles we have that TMDB lists
 # under these ids.
-PROVIDER_NAME_BY_ID = {350: "Apple TV Plus"}
+# B5.22: id 531, Paramount's subscription, which TMDB lists as "Paramount
+# Plus", a name neither ALLOWED_PROVIDERS nor the app has (the Nightly of 26/12
+# dropped it 90 times in the eight countries of then). The app shows "Paramount
+# Plus Premium" as "Paramount+".
+PROVIDER_NAME_BY_ID = {350: "Apple TV Plus", 531: "Paramount Plus Premium"}
 
 # TMDb's release types, the ones public.media_release_dates keeps per country
 # (B5.11; the server's CHECK is 1..6): 1 premiere, 2 theatrical (limited),
@@ -131,7 +145,7 @@ def regional_release_dates(data: dict | None,
     from TMDb's release_dates payload — /movie/{id}/release_dates, or the key
     a detail call appends: {region: {release_type: 'YYYY-MM-DD'}}.
 
-    Only the countries of *regions* (CURATED_REGIONS, the eight) and the types
+    Only the countries of *regions* (CURATED_REGIONS by default) and the types
     of RELEASE_TYPES (1..6); per country and type the EARLIEST date, cut to
     YYYY-MM-DD from TMDb's timestamp, whatever TMDb's order (a country listed
     twice is one country). An entry of another type, with an empty date or

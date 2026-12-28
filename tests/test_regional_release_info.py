@@ -138,8 +138,8 @@ class ReleaseDatesTest(unittest.TestCase):
 
     def test_r3_a_country_outside_the_eight_is_ignored_and_one_without_entries_is_absent(self):
         payload = _movie(
-            _country("FR", _release(3, "2021-01-01" + T)),
-            _country("GB", _release(3, "2021-01-02" + T)),
+            _country("JP", _release(3, "2021-01-01" + T)),
+            _country("KR", _release(3, "2021-01-02" + T)),
             _country("BR"),                                   # no entries
             _country("AR", _release(9, "2021-01-03" + T)),    # only entries that are skipped
             _country("es", _release(3, "2021-01-05" + T)),    # never one of the eight: lowercase,
@@ -148,8 +148,9 @@ class ReleaseDatesTest(unittest.TestCase):
             _country("ES", _release(3, "2021-01-04" + T)),
         )
         self.assertEqual(regional_release_dates(payload), {"ES": {3: "2021-01-04"}})
-        # Positive control: the eight are the curated regions, and a narrower tuple narrows the answer.
-        self.assertEqual(CURATED_REGIONS, ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES"))
+        # Positive control: the eighteen are the curated regions, and a narrower tuple narrows the answer.
+        self.assertEqual(CURATED_REGIONS, ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
+                                           "GB", "IE", "FR", "DE", "IT", "PT", "NL", "SA", "CA", "AU"))
         both = _movie(_country("US", _release(3, "2021-01-01" + T)), _country("ES", _release(3, "2021-01-04" + T)))
         self.assertEqual(regional_release_dates(both, regions=("US",)), {"US": {3: "2021-01-01"}})
         # An empty or absent payload is nothing; so is a show's content_ratings (no release dates in it).
@@ -168,7 +169,7 @@ class CertificationsTest(unittest.TestCase):
                      _release(4, "2021-11-01" + T, "R")),
             _country("ES", _release(3, "2021-09-17" + T, "   ")),   # blank only: absent
             _country("MX", _release(3, "2021-10-21" + T, "B")),
-            _country("FR", _release(3, "2021-09-15" + T, "12")),    # not one of the eight
+            _country("JP", _release(3, "2021-09-15" + T, "12")),    # not a curated region
         )
         self.assertEqual(regional_certifications(payload, "movie"), {"US": "PG-13", "MX": "B"})
         # A country listed twice is read on: the first non-empty of all its entries, in TMDb's order.
@@ -177,7 +178,7 @@ class CertificationsTest(unittest.TestCase):
 
     def test_r5_a_shows_rating_per_country(self):
         payload = _show(_rating("US", "TV-MA"), _rating("BR", " 16 "), _rating("AR", ""), _rating("CL", "   "),
-                        _rating("DE", "16"))
+                        _rating("NZ", "16"))
         self.assertEqual(regional_certifications(payload, "tv"), {"US": "TV-MA", "BR": "16"})
         # Control: the same payload read as a movie has no release_dates entries, so no certification.
         self.assertEqual(regional_certifications(payload, "movie"), {})
@@ -404,7 +405,7 @@ class WriteRegionalInfoTest(unittest.TestCase):
     def test_a_movie_payload_writes_both_tables(self):
         db = _db()
         payload = _movie(_country("US", _release(3, "2021-10-22" + T, "PG-13"), _release(4, "2021-11-01" + T)),
-                         _country("FR", _release(3, "2021-09-15" + T, "12")))
+                         _country("JP", _release(3, "2021-09-15" + T, "12")))
         self.assertEqual(write_regional_info(db, "uuid-1", "movie", payload), (2, 1))
         self.assertEqual(db.client.tables, ["media_release_dates", "media_certifications"])
         rows = {name: rows for name, _, rows, _ in db.client.calls}
@@ -419,7 +420,7 @@ class WriteRegionalInfoTest(unittest.TestCase):
         self.assertEqual(db.client.tables, ["media_certifications"])
 
     def test_nothing_for_the_eight_makes_no_request(self):
-        for payload in ({}, None, _movie(_country("FR", _release(3, "2021-09-15" + T, "12")))):
+        for payload in ({}, None, _movie(_country("JP", _release(3, "2021-09-15" + T, "12")))):
             with self.subTest(payload=payload):
                 db = _db()
                 self.assertEqual(write_regional_info(db, "uuid-1", "movie", payload), (0, 0))

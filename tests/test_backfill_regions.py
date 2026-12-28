@@ -42,7 +42,7 @@ ALL_ASKED = [(media_type, tmdb_id) for media_type, tmdb_id in TITLES]
 MOVIE_US = {"results": [{"iso_3166_1": "US", "release_dates": [
     {"certification": "R", "release_date": "1999-10-15" + T, "type": 3}]}]}           # 1 date row, 1 certification
 SHOW_US = {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}]}                       # 1 certification
-NOTHING_FOR_THE_EIGHT = {"results": [{"iso_3166_1": "FR", "release_dates": [
+NOTHING_FOR_THE_EIGHT = {"results": [{"iso_3166_1": "JP", "release_dates": [
     {"certification": "12", "release_date": "2021-01-01" + T, "type": 3}]}]}
 
 SUMMARY_RE = re.compile(

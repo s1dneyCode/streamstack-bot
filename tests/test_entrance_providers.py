@@ -49,9 +49,9 @@ from tests.test_door_entrances import (ADMITTED, ASKING, ASKING_NOWHERE, IN_CHIL
 from tests.test_regional_sites import OLD_MOVIE, _ApiError, _Db, _Query, _run_changes, _Tmdb
 
 # Carried names in the US (a subscription) and Mexico (a purchase), a name the app does not carry in
-# Chile, and a country outside the eight. What an entrance must keep of it: the two carried names.
+# Chile, and a country outside the curated regions. What an entrance must keep of it: the two carried names.
 MIXED = _providers(US=[("flatrate", "Netflix")], CL=[("flatrate", NOT_CARRIED)],
-                   MX=[("buy", "Amazon Video")], FR=[("flatrate", "Netflix")])
+                   MX=[("buy", "Amazon Video")], JP=[("flatrate", "Netflix")])
 MIXED_ROWS = {("Netflix", "US", "flatrate"), ("Amazon Video", "MX", "buy")}
 # A carried name in Chile only: kept, and not streamable (no US flatrate).
 CHILE_ROWS = {("Netflix", "CL", "flatrate")}
@@ -177,7 +177,7 @@ class SyncChangesEntranceTest(unittest.TestCase):
         self.assertEqual(_entrance(out, "CHANGES"), [("recorded", "1"), ("with_platforms", "0"), ("errors", "0")])
 
     def test_w5_a_rejected_title_writes_nothing(self):
-        payloads = {"/movie/901": dict(QUIET, **{"watch/providers": _providers(FR=[("flatrate", "Netflix")])}),
+        payloads = {"/movie/901": dict(QUIET, **{"watch/providers": _providers(JP=[("flatrate", "Netflix")])}),
                     "/movie/902": dict(KNOWN, poster_path=None, **{"watch/providers": MIXED}),
                     "/movie/903": dict(QUIET, **{"watch/providers": _providers(CL=[("flatrate", NOT_CARRIED)])}),
                     "/movie/900": dict(KNOWN, **{"watch/providers": MIXED})}

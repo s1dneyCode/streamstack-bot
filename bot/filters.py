@@ -7,7 +7,6 @@ coverage_sweep.py, and since B5.19 sync_trakt.py's awaited titles).
 import re
 from datetime import date, timedelta
 
-from .tmdb import CURATED_REGIONS
 from .supabase_client import ALLOWED_PROVIDERS
 
 # Single source of truth for which original languages the catalog accepts.
@@ -84,8 +83,8 @@ def passes_sync_quality_filter(item: dict) -> bool:
 #     release date from DOOR_RECENT_DAYS ago to today, both ends included, with
 #     popularity DOOR_RECENT_MIN_POPULARITY or more.
 #   Otherwise ASK THE PROVIDERS: admit when there is at least one name under
-#     flatrate, rent or buy in at least one of tmdb.CURATED_REGIONS that the
-#     app carries; reject when there is none.
+#     flatrate, rent or buy in at least one of DOOR_REGIONS that the app
+#     carries; reject when there is none.
 #
 # A NAME COUNTS ONLY WHEN THE APP CARRIES IT (B5.13.1): the name, whole, is in
 # supabase_client.ALLOWED_PROVIDERS, the one set the writers keep a provider
@@ -118,6 +117,13 @@ _DOOR_SPAM_TITLE = re.compile(
     rf"[0-9]{{{DOOR_SPAM_MIN_DIGITS},}}[^ ]*\.(?:{'|'.join(DOOR_SPAM_ENDINGS)})",
     re.IGNORECASE | re.ASCII,
 )
+
+# The countries whose providers count (B5.22): the door's own eight, written
+# out. tmdb.CURATED_REGIONS grew to eighteen so that the writers keep the ten
+# new countries (GB to AU); read here, those ten would let in titles nobody
+# asked for, known only in Britain or Germany, so the door keeps the eight it
+# was decided with on 14/12 and its answers do not change.
+DOOR_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
 
 # The provider kinds that count: a subscription, a rental or a purchase.
 DOOR_PROVIDER_KINDS = ("flatrate", "rent", "buy")
@@ -176,10 +182,11 @@ def door_admits_on_providers(providers: dict) -> bool:
     """The door's second step, for a DOOR_ASK: True when *providers* (the shape
     TmdbClient.get_watch_providers returns, {region: {kind: [name, ...]}}; a
     region or a kind not written counts as an empty list) has at least one
-    name under flatrate, rent or buy in at least one of CURATED_REGIONS that
+    name under flatrate, rent or buy in at least one of DOOR_REGIONS that
     the app carries: the name, whole, in ALLOWED_PROVIDERS, compared as the
-    writers compare it."""
-    for region in CURATED_REGIONS:
+    writers compare it. A country outside DOOR_REGIONS is never read, even
+    when the writers keep it (B5.22)."""
+    for region in DOOR_REGIONS:
         kinds = providers.get(region) or {}
         for kind in DOOR_PROVIDER_KINDS:
             if any(name in ALLOWED_PROVIDERS for name in kinds.get(kind) or ()):

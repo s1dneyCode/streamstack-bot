@@ -45,9 +45,8 @@ from datetime import date, timedelta
 from unittest import mock
 
 from bot import filters, supabase_client
-from bot.filters import (DOOR_ADMIT, DOOR_ASK, DOOR_REJECT, door_admits_on_providers, door_verdict,
+from bot.filters import (DOOR_ADMIT, DOOR_ASK, DOOR_REGIONS, DOOR_REJECT, door_admits_on_providers, door_verdict,
                          passes_catalogue_door, passes_sync_quality_filter)
-from bot.tmdb import CURATED_REGIONS
 
 TABLE = pathlib.Path(__file__).resolve().parent / "catalogue_door_cases_20261215.json"
 TABLE_SHA256 = "53116f63b37c60ff51807bc26decd9f9d9a498fd2f8c550fb60547c997a2fbf4"
@@ -189,7 +188,7 @@ class TableTest(_DoorTestCase):
         self.assertEqual(RULE["awaited_popularity"], filters.DOOR_AWAITED_MIN_POPULARITY)
         self.assertEqual(RULE["recent_days"], filters.DOOR_RECENT_DAYS)
         self.assertEqual(RULE["recent_popularity"], filters.DOOR_RECENT_MIN_POPULARITY)
-        self.assertEqual(tuple(RULE["regions"]), CURATED_REGIONS)
+        self.assertEqual(tuple(RULE["regions"]), DOOR_REGIONS)
         self.assertEqual(tuple(RULE["kinds"]), filters.DOOR_PROVIDER_KINDS)
         self.assertEqual(tuple(RULE["spam_endings"]), filters.DOOR_SPAM_ENDINGS)
         self.assertEqual(RULE["spam_min_digits"], filters.DOOR_SPAM_MIN_DIGITS)
@@ -215,7 +214,7 @@ class DoorTest(_DoorTestCase):
         providers = _providers(p5)
         # The row's country outside the eight reaches the door as the row writes it...
         self.assertEqual(providers["GB"]["flatrate"], ["Netflix"])
-        self.assertNotIn("GB", CURATED_REGIONS)
+        self.assertNotIn("GB", DOOR_REGIONS)
         self.assertFalse(passes_catalogue_door(_item(p5), providers, today=TODAY))
         # ...and the country is what refuses it: the same providers under one of the eight admit it.
         self.assertTrue(passes_catalogue_door(_item(p5), {"CL": providers["GB"]}, today=TODAY))
@@ -248,7 +247,7 @@ class DoorTest(_DoorTestCase):
 
     def test_d3_the_second_step_reads_the_eight_countries_and_the_three_kinds_only(self):
         one = {"flatrate": ["Netflix"], "rent": [], "buy": []}
-        for region in CURATED_REGIONS:
+        for region in DOOR_REGIONS:
             with self.subTest(region=region):
                 self.assertTrue(door_admits_on_providers({region: one}))
         for kind in ("flatrate", "rent", "buy"):
@@ -259,7 +258,7 @@ class DoorTest(_DoorTestCase):
         self.assertFalse(door_admits_on_providers({"CL": {"ads": ["Netflix"], "free": ["Amazon Video"]}}))
         self.assertFalse(door_admits_on_providers({}))
         self.assertFalse(door_admits_on_providers({region: {"flatrate": [], "rent": [], "buy": []}
-                                                   for region in CURATED_REGIONS}))
+                                                   for region in DOOR_REGIONS}))
 
     def test_d8_every_name_the_app_carries_admits_and_a_name_it_does_not_never_does(self):
         asking = _item(BY_ID["K2"])                                         # 49 votes, old, quiet: it asks
@@ -306,7 +305,7 @@ class DoorTest(_DoorTestCase):
             self.assertTrue(any(name in other for other in carried), name)
         for name in padded_names:
             self.assertIn(name.strip(), carried)
-        for region in CURATED_REGIONS:
+        for region in DOOR_REGIONS:
             for kind in filters.DOOR_PROVIDER_KINDS:
                 for name in outside:
                     with self.subTest(region=region, kind=kind, outside=name):
@@ -319,12 +318,12 @@ class DoorTest(_DoorTestCase):
         # B5.13.1 - 0a.1: the carried name in another kind, or another country, than the names the app does
         # not carry. The door reads every list of every one of the eight, not the first one that has names.
         asking = _item(BY_ID["K2"])
-        last = CURATED_REGIONS[-1]
+        last = DOOR_REGIONS[-1]
         cases = {
             "another kind": {"BR": {"flatrate": ["Globoplay"], "rent": ["Amazon Video"]}},
             "the last kind": {"ES": {"flatrate": ["Rakuten TV"], "rent": ["Rakuten TV"], "buy": ["Apple TV Store"]}},
             "another country": {"US": {"flatrate": ["Claro video"]}, "CL": {"flatrate": ["Netflix"]}},
-            "the last country": dict({region: {"flatrate": ["Globoplay"]} for region in CURATED_REGIONS[:-1]},
+            "the last country": dict({region: {"flatrate": ["Globoplay"]} for region in DOOR_REGIONS[:-1]},
                                      **{last: {"buy": ["Amazon Video"]}}),
         }
         for name, providers in cases.items():
