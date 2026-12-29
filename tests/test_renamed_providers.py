@@ -21,7 +21,11 @@ knows only the old name, so every writer dropped it.
   R5 get_discover_by_provider sends the region asked for ("US" when none is) and
      stops at TMDB's total_pages; backfills.yml carries `renamed-providers` once,
      just above `mixed-titles`, and its job runs the script with the three
-     secrets on that step only.
+     secrets on that step only;
+  R6 (B5.25 · 2) the two Apple TV channels TMDB spells otherwise, "Paramount
+     Plus Apple TV channel" and "AMC Plus Apple TV Channel", compared whole, in
+     lower case and stripped, get ALLOWED_PROVIDERS' spelling, so the writers
+     keep them; a name that only contains one of them keeps TMDB's.
 
 Fakes only: tests/test_fix_mixed_titles.py's database (tables as lists, every
 operation recorded, a select answering only the columns it asks for) under the
@@ -43,6 +47,7 @@ from unittest import mock
 import requests
 
 from bot import refresh_renamed_providers as mod
+from bot.supabase_client import ALLOWED_PROVIDERS
 from bot.sync_changes import record_providers
 from bot.tmdb import CURATED_REGIONS, TmdbClient
 from tests.test_backfill_dark_logos import _job
@@ -213,6 +218,27 @@ class NameByIdTest(unittest.TestCase):
         self.assertEqual(record_providers(_Db(store), "m-ted", mexico, dropped), (True, False))
         self.assertEqual(_rows(store, "m-ted"), {("Apple TV Plus", "MX", "flatrate")})
         self.assertEqual(dropped, {})
+
+    def test_r6_the_two_apple_tv_channels_get_the_spelling_the_app_knows(self):
+        payload = {"results": {
+            "US": {"flatrate": [_entry(1853, "Paramount Plus Apple TV channel"),
+                                _entry(1854, " amc plus apple tv channel "),
+                                _entry(1855, "AMC Plus Apple TV Channel"),          # already right: once
+                                _entry(1856, "Paramount Plus Apple TV channel 4K")]},  # not the whole name
+            "MX": {"rent": [_entry(1853, "PARAMOUNT PLUS APPLE TV CHANNEL")]}}}
+        providers = TmdbClient(api_key="fake-tmdb-key").get_watch_providers(TED, "tv", data=payload)
+        self.assertEqual(providers["US"]["flatrate"], ["Paramount Plus Apple TV Channel", "AMC Plus Apple TV Channel",
+                                                       "Paramount Plus Apple TV channel 4K"])
+        self.assertEqual(providers["MX"], {"flatrate": [], "rent": ["Paramount Plus Apple TV Channel"], "buy": []})
+        self.assertLessEqual({"Paramount Plus Apple TV Channel", "AMC Plus Apple TV Channel"}, ALLOWED_PROVIDERS)
+
+        # The writers keep both; only the name that is not one of the two is dropped.
+        store, dropped = _Store(MEDIA), {}
+        self.assertEqual(record_providers(_Db(store), "m-ted", providers, dropped), (True, True))
+        self.assertEqual(_rows(store, "m-ted"), {("Paramount Plus Apple TV Channel", "US", "flatrate"),
+                                                 ("AMC Plus Apple TV Channel", "US", "flatrate"),
+                                                 ("Paramount Plus Apple TV Channel", "MX", "rent")})
+        self.assertEqual(dropped, {"Paramount Plus Apple TV channel 4K": 1})
 
 
 # ── R2-R4: the script ─────────────────────────────────────────────────────────

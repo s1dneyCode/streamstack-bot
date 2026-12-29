@@ -53,9 +53,11 @@ CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
 # them; bot/refresh_renamed_providers.py, which walks a discover per country,
 # walks ten more. The app shows them later (version 68). The catalogue's door
 # does NOT read this constant: it keeps its own eight (filters.DOOR_REGIONS),
-# so a title known only in one of the ten does not come in through it. Readers
-# that ignore the country (the States rule, the server's has_flatrate) do count
-# the ten's rows: backfill_more_countries.py's docstring says which.
+# so a title known only in one of the ten does not come in through it. Nor
+# does the States rule (the enrichment's States step and backfill_states.py):
+# since B5.24 a title is streamable only for a row in filters.DOOR_REGIONS.
+# Readers that ignore the country (the server's has_flatrate and has_rent_buy)
+# do count the ten's rows: backfill_more_countries.py's docstring says which.
 
 # B5.21: the name the app knows for a provider TMDB renamed, by its
 # provider_id. TMDB renamed Apple's subscription, id 350, from "Apple TV Plus"
@@ -73,6 +75,14 @@ CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
 # dropped it 90 times in the eight countries of then). The app shows "Paramount
 # Plus Premium" as "Paramount+".
 PROVIDER_NAME_BY_ID = {350: "Apple TV Plus", 531: "Paramount Plus Premium"}
+
+# B5.25: two Apple TV channels TMDB spells otherwise than ALLOWED_PROVIDERS
+# ("Paramount Plus Apple TV channel"), so every writer dropped them. A name
+# compared WHOLE, in lower case and stripped, gets ALLOWED_PROVIDERS' spelling;
+# a name that only contains one of them keeps TMDB's. Only these two. Applied
+# after PROVIDER_NAME_BY_ID, in get_watch_providers.
+PROVIDER_SPELLING = {"paramount plus apple tv channel": "Paramount Plus Apple TV Channel",
+                     "amc plus apple tv channel": "AMC Plus Apple TV Channel"}
 
 # TMDb's release types, the ones public.media_release_dates keeps per country
 # (B5.11; the server's CHECK is 1..6): 1 premiere, 2 theatrical (limited),
@@ -1879,8 +1889,10 @@ class TmdbClient:
 
         Since B5.21 an entry whose provider_id is in PROVIDER_NAME_BY_ID gets
         that name, whatever its provider_name says (by id, never by name); any
-        other entry keeps TMDB's name. Each list keeps TMDB's order and holds
-        a name once.
+        other entry keeps TMDB's name. Since B5.25 a name that is, whole, in
+        lower case and stripped, one of PROVIDER_SPELLING's two (the Apple TV
+        channels of Paramount and AMC) gets ALLOWED_PROVIDERS' spelling. Each
+        list keeps TMDB's order and holds a name once.
         """
         if data is None:
             try:
@@ -1893,6 +1905,8 @@ class TmdbClient:
             kept: list[str] = []
             for p in entries:
                 name = PROVIDER_NAME_BY_ID.get(p.get("provider_id")) or p.get("provider_name")
+                if isinstance(name, str):
+                    name = PROVIDER_SPELLING.get(name.strip().lower(), name)
                 if name and name not in kept:
                     kept.append(name)
             return kept
