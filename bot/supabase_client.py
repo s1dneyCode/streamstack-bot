@@ -2159,11 +2159,13 @@ class SupabaseClient:
         """
         {media_id: [season, ...]} for *media_ids* (every id a key, [] when it
         has none), each season id, media_id, season_number, name,
-        episode_count and air_date, in keyset pages. Raises on failure: a
+        episode_count, air_date and poster_url (B5.29: which season posters
+        bot/episodes.py copies), in keyset pages. Raises on failure: a
         failed read must never pass for shows without seasons (B5.23).
         """
         seasons: dict = {media_id: [] for media_id in media_ids}
-        for row in self._pages_by_id("media_seasons", "id, media_id, season_number, name, episode_count, air_date",
+        for row in self._pages_by_id("media_seasons",
+                                     "id, media_id, season_number, name, episode_count, air_date, poster_url",
                                      lambda q: q.in_("media_id", list(media_ids))):
             seasons.setdefault(row["media_id"], []).append(row)
         return seasons
@@ -2186,6 +2188,15 @@ class SupabaseClient:
         and would empty it (B5.23). Raises on failure.
         """
         self.client.table("media_seasons").update(dict(fields)).eq("id", season_id).execute()
+
+    def update_season_poster(self, media_id: str, season_number: int, poster_url: str) -> None:
+        """
+        One UPDATE of media_seasons.poster_url alone, by media_id AND
+        season_number: the season poster bot/episodes.py copied (B5.29).
+        Never upsert_seasons, which writes every column. Raises on failure.
+        """
+        (self.client.table("media_seasons").update({"poster_url": poster_url})
+         .eq("media_id", media_id).eq("season_number", season_number).execute())
 
     def get_existing_tmdb_ids(self) -> set[int]:
         """

@@ -118,7 +118,8 @@ class PolicyTableTest(unittest.TestCase):
                               ("tmdb/w185/abc123.jpg", YEAR),                     # tmdb_mirror: TMDb's file
                               ("posters/603.jpg", WEEK),                          # migrate_poster: a slot
                               ("carousels/603/0.jpg", WEEK),                      # migrate_carousel: a slot
-                              ("seasons/1399/1.jpg", WEEK)):                      # season posters: a slot
+                              ("seasons/1399/1.jpg", WEEK),                       # season posters: a slot
+                              ("seasons/1399/1-kvuN0aKiDPXSfmTg5ICh.jpg", YEAR)):  # episodes: TMDb's stem
             with self.subTest(name=name):
                 self.assertEqual(policy.cache_seconds_for(name), seconds)
 

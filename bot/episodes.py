@@ -74,8 +74,45 @@ write. Every line that quotes an exception goes
 through redact_query (a TMDB error quotes the api_key). TMDB's 401 ends the
 run, as everywhere (TmdbClient._get exits).
 
+The season posters (B5.29). While it follows a show, the walk notes the
+seasons whose poster must be copied; AFTER the last show it copies them, the
+most popular show first. Until B5.29 only the enrichment and backfill_seasons
+uploaded a season's poster, so a season that premiered after them kept none:
+when B5.29 was ordered, 1,161 of the 1,359 seasons numbered 2 or more that
+premiered since September had no poster. The /tv/{id} answer the walk already
+gets carries every season's poster_path, and the walk dropped it: no request
+to TMDB's API and no read are added (get_show_seasons brings poster_url too).
+  Which: a season numbered above 0, dated by TMDB from POSTERS_FROM
+  (2026-09-01) on, those still to come included (no date, no poster), with a
+  poster_path, whose poster_url is null, or is one this module copied
+  (…/seasons/{tmdb_id}/{season}-{stem}.jpg; the stored addresses end in '?')
+  and TMDB's file is now another. The other writers' posters
+  (seasons/{tmdb_id}/{season}.jpg) are never replaced. A season this run
+  inserted gets its poster the same night; one whose insert failed does not.
+  How: migrate_images.download_image at w500, then upload_image to
+  seasons/{tmdb_id}/{season}-{stem}.jpg with the cache policy's year (the
+  key names TMDB's file, so its bytes never change), then one UPDATE of
+  poster_url alone, by media_id and season_number
+  (SupabaseClient.update_season_poster). A download or an upload that answers
+  None writes nothing, and a season never goes through upsert_seasons for
+  it. Nothing is deleted: a file a newer poster replaces stays in Storage.
+  Why after the walk: a poster costs a CDN download, an upload and an UPDATE
+  (at most 2,641 the first night), and the episodes come first. So the
+  walk's own budget (60 minutes in the nightly, 170 by hand) covers both,
+  checked before each poster too, and what it leaves waits for the next run,
+  which notes it again: no cursor.
+  Limits: ten failed posters in a row stop the posters (Storage or the CDN is
+  not answering); a walk stopped by its 25 failures copies none. A poster
+  never fails the episodes: it is not in errors=, nor in the 25-in-a-row
+  count, nor in the exit code.
+
 Lines. One per season written: the title, the season, the episodes new and
-changed. At the end, on its own line,
+changed; one per poster that did not land, the exception through
+redact_query. At the end of the walk, on its own line,
+    [BOT] SEASON_POSTERS wanted=N written=N failed=N left=N
+([EPISODES] by hand): `wanted` the posters noted, `written` the ones copied,
+`failed` the ones that did not land, `left` the ones the budget or a stop did
+not reach. Then, on its own line,
     [BOT] EPISODES shows=N seasons_read=N new_seasons=N new_episodes=N changed_episodes=N missing=N errors=N left=N
 after the nightly's SUMMARY ([EPISODES] by hand). `shows` counts the shows
 whose detail was asked, `left` the ones the budget or the stop did not reach.
@@ -88,12 +125,15 @@ Env: TMDB_API_KEY, SUPABASE_URL, SUPABASE_KEY.
 """
 
 import os
+import re
 import sys
 import time
 from datetime import date
 
 import requests
 
+from . import migrate_images
+from .image_cache_policy import cache_seconds_for
 from .supabase_client import SupabaseClient
 from .tmdb import TmdbClient
 from .utils import redact_query
@@ -107,6 +147,9 @@ LAST_EPISODE_DAYS = 14         # a season whose last episode aired at most this 
 NEXT_EPISODE_DAYS = 60         # and one whose next episode airs at most this many days ahead
 STAT_KEYS = ("shows", "seasons_read", "new_seasons", "new_episodes", "changed_episodes", "missing", "errors",
              "left")
+POSTERS_FROM = "2026-09-01"    # a season TMDB dates from this day on, or still to come, gets its poster copied
+MAX_POSTER_FAILURES_IN_A_ROW = 10
+POSTER_KEYS = ("wanted", "written", "failed", "left")
 
 
 class ShowError(Exception):
@@ -178,6 +221,102 @@ def seasons_to_read(detail: dict, ours: dict, today: date) -> list[int]:
     return sorted(wanted)
 
 
+def posters_line(prefix: str, counts: dict) -> str:
+    """The posters' line at the end of the walk: `<prefix> SEASON_POSTERS wanted=N … left=N`."""
+    return f"{prefix} SEASON_POSTERS " + " ".join(f"{key}={counts[key]}" for key in POSTER_KEYS)
+
+
+def _poster_file(path) -> tuple[str, str] | None:
+    """(TMDB's file name, its stem) of a season's poster_path, a query left
+    out; None when there is none."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    file = migrate_images.poster_basename(path.strip()).split("?", 1)[0]
+    stem = file.rsplit(".", 1)[0]
+    return (file, stem) if stem else None
+
+
+def _our_stem(poster_url, tmdb_id, number) -> str | None:
+    """The stem of a poster this module copied for that season
+    (…/seasons/{tmdb_id}/{number}-{stem}.jpg, a '?' or a query after it, as
+    the stored addresses end); None for any other address, the other
+    writers' seasons/{tmdb_id}/{number}.jpg included."""
+    if not isinstance(poster_url, str):
+        return None
+    found = re.search(rf"/seasons/{tmdb_id}/{number}-([^/?]+)\.jpg(?:\?.*)?$", poster_url)
+    return found.group(1) if found else None
+
+
+def posters_to_copy(show: dict, detail: dict, ours: dict, inserted: set) -> list[dict]:
+    """The seasons of one show whose poster this run copies, by season
+    number, from its detail, our seasons (*ours*, by season_number) and the
+    seasons this run inserted (*inserted*)."""
+    since = date.fromisoformat(POSTERS_FROM)
+    listed: dict = {}
+    for entry in detail.get("seasons") or []:
+        number = entry.get("season_number") if isinstance(entry, dict) else None
+        if isinstance(number, int) and number > 0:
+            listed[number] = entry
+    wanted = []
+    for number in sorted(listed):
+        entry = listed[number]
+        aired, found = _day(entry.get("air_date")), _poster_file(entry.get("poster_path"))
+        if aired is None or aired < since or found is None:
+            continue
+        mine = ours.get(number)
+        if mine is None and number not in inserted:
+            continue                            # its insert failed: there is no row to write
+        held = None if mine is None else mine.get("poster_url")
+        if held is not None and _our_stem(held, show["tmdb_id"], number) in (None, found[1]):
+            continue                            # another writer's, or ours with TMDB's file
+        wanted.append({"media_id": show["id"], "tmdb_id": show["tmdb_id"], "title": show.get("title"),
+                       "number": number, "file": found[0], "stem": found[1]})
+    return wanted
+
+
+def copy_posters(db: SupabaseClient, wanted: list[dict], out_of_time, prefix: str) -> dict:
+    """Copy the posters noted (*wanted*, in the walk's order) while
+    *out_of_time()* is false; returns the counts (POSTER_KEYS). Never raises
+    but for SystemExit: a poster that does not land is its line and a count."""
+    counts = dict.fromkeys(POSTER_KEYS, 0)
+    counts["wanted"] = len(wanted)
+    in_a_row = 0
+    for index, season in enumerate(wanted):
+        if out_of_time():
+            counts["left"] = len(wanted) - index
+            print(f"{prefix} Season posters: the time budget is spent; {counts['left']} poster(s) left.")
+            break
+        why = None
+        try:
+            image = migrate_images.download_image(f"{migrate_images.POSTER_BASE}/{season['file']}")
+            if not image:
+                why = "the download failed"
+            else:
+                url = db.upload_image(migrate_images.BUCKET,
+                                      (key := f"seasons/{season['tmdb_id']}/{season['number']}-{season['stem']}.jpg"),
+                                      image, cache_seconds=cache_seconds_for(key))
+                if not url:
+                    why = "the upload failed"
+                else:
+                    db.update_season_poster(season["media_id"], season["number"], url)
+        except Exception as exc:
+            why = _said(exc)
+        if why is None:
+            counts["written"] += 1
+            in_a_row = 0
+            continue
+        counts["failed"] += 1
+        in_a_row += 1
+        print(f"{prefix} «{season['title']}» tv/{season['tmdb_id']} season {season['number']} — poster not "
+              f"copied: {why}; the season keeps what it had")
+        if in_a_row >= MAX_POSTER_FAILURES_IN_A_ROW:
+            counts["left"] = len(wanted) - index - 1
+            print(f"{prefix} Season posters: {MAX_POSTER_FAILURES_IN_A_ROW} failures in a row; stopping with "
+                  f"{counts['left']} poster(s) left (Storage or TMDB's image CDN is not answering).")
+            break
+    return counts
+
+
 def episode_rows(answer: list[dict], stored: dict) -> tuple[list[dict], int, int]:
     """(the rows to upsert, how many are new, how many changed): only the
     episodes that differ from ours (*stored*, by episode_number). A name or a
@@ -208,10 +347,11 @@ def episode_rows(answer: list[dict], stored: dict) -> tuple[list[dict], int, int
 
 
 def follow_season(db: SupabaseClient, tmdb: TmdbClient, show: dict, number: int, mine: dict | None,
-                  stats: dict) -> tuple[list[dict], str | None]:
+                  stats: dict, inserted: set | None = None) -> tuple[list[dict], str | None]:
     """One season asked and written: (the episode rows written, what its line
     says, None when nothing was written). Raises when it cannot be followed;
-    nothing after the failing write is written, the mark least of all."""
+    nothing after the failing write is written, the mark least of all. A new
+    season's number goes into *inserted* once its insert came back."""
     answer = tmdb._get(f"/tv/{show['tmdb_id']}/season/{number}")
     episodes = answer.get("episodes") if isinstance(answer, dict) else None
     if not isinstance(episodes, list):
@@ -227,6 +367,8 @@ def follow_season(db: SupabaseClient, tmdb: TmdbClient, show: dict, number: int,
         season_id = next((r["id"] for r in landed if r.get("season_number") == number), None)
         if season_id is None:
             raise ShowError(f"season {number} did not come back from its insert")
+        if inserted is not None:
+            inserted.add(number)
         stats["new_seasons"] += 1
         stored: dict = {}
         fields = {"episode_count": count} if count else {}
@@ -259,9 +401,11 @@ def follow_season(db: SupabaseClient, tmdb: TmdbClient, show: dict, number: int,
 
 
 def follow_show(db: SupabaseClient, tmdb: TmdbClient, show: dict, stored: list[dict], today: date, stats: dict,
-                prefix: str) -> int:
-    """One show: its detail asked once, then the seasons that moved. Returns
-    how many of its seasons failed; raises when the show cannot be followed."""
+                prefix: str, posters: list | None = None) -> int:
+    """One show: its detail asked once, then the seasons that moved, and
+    the seasons whose poster must be copied added to *posters* (copied after
+    the walk). Returns how many of its seasons failed; raises when the show
+    cannot be followed."""
     label = f"{prefix} «{show.get('title')}» tv/{show['tmdb_id']}"
     try:
         detail = tmdb._get(f"/tv/{show['tmdb_id']}", quiet_statuses=frozenset({404}))
@@ -275,11 +419,11 @@ def follow_show(db: SupabaseClient, tmdb: TmdbClient, show: dict, stored: list[d
     if not isinstance(detail, dict) or not isinstance(detail.get("seasons"), list):
         raise ShowError("TMDB's answer carries no seasons; nothing written")
     ours = {season["season_number"]: season for season in stored}
-    failures, runtime_written = 0, False
+    failures, runtime_written, inserted = 0, False, set()
     for number in seasons_to_read(detail, ours, today):
         stats["seasons_read"] += 1
         try:
-            rows, said = follow_season(db, tmdb, show, number, ours.get(number), stats)
+            rows, said = follow_season(db, tmdb, show, number, ours.get(number), stats, inserted)
         except Exception as exc:
             failures += 1
             print(f"{label} season {number} — error: {_said(exc)}")
@@ -287,6 +431,8 @@ def follow_show(db: SupabaseClient, tmdb: TmdbClient, show: dict, stored: list[d
         runtime_written = runtime_written or any(row.get("runtime") for row in rows)
         if said:
             print(f"{label} season {number} — {said}")
+    if posters is not None:
+        posters.extend(posters_to_copy(show, detail, ours, inserted))
     if runtime_written and not show.get("runtime"):
         db.update_tv_runtime(media_id=show["id"])
     return failures
@@ -294,7 +440,8 @@ def follow_show(db: SupabaseClient, tmdb: TmdbClient, show: dict, stored: list[d
 
 def follow_shows(db: SupabaseClient, tmdb: TmdbClient, today: date, budget_min: float, clock,
                  prefix: str = "[BOT]") -> dict:
-    """The whole walk; returns its counts (STAT_KEYS). Never raises but for
+    """The whole walk, then the season posters it noted; returns the walk's
+    counts (STAT_KEYS) and prints the posters' line. Never raises but for
     TMDB's 401 (SystemExit): a failed read of the shows is one line and one
     error, and no show is followed."""
     stats = empty_stats()
@@ -303,13 +450,15 @@ def follow_shows(db: SupabaseClient, tmdb: TmdbClient, today: date, budget_min: 
     except Exception as exc:
         stats["errors"] += 1
         print(f"{prefix} Episodes: the shows to follow could not be read — {_said(exc)}; none followed.")
+        print(posters_line(prefix, dict.fromkeys(POSTER_KEYS, 0)))
         return stats
     print(f"{prefix} Episodes: {len(shows)} show(s) to follow, the most popular first "
           f"(time budget {budget_min} min).")
     started = clock()
-    in_a_row = 0
+    in_a_row, stopped = 0, False
     seasons: dict = {}
     unread: str | None = None
+    posters: list = []
     for index, show in enumerate(shows):
         if clock() - started >= budget_min * 60:
             stats["left"] = len(shows) - index
@@ -333,7 +482,7 @@ def follow_shows(db: SupabaseClient, tmdb: TmdbClient, today: date, budget_min: 
                 continue                            # the enrichment brings its seasons, with their posters
             stats["shows"] += 1
             try:
-                failed = follow_show(db, tmdb, show, stored, today, stats, prefix)
+                failed = follow_show(db, tmdb, show, stored, today, stats, prefix, posters)
             except Exception as exc:
                 failed = 1
                 print(f"{label} — error: {_said(exc)}")
@@ -343,7 +492,16 @@ def follow_shows(db: SupabaseClient, tmdb: TmdbClient, today: date, budget_min: 
             stats["left"] = len(shows) - index - 1
             print(f"{prefix} Episodes: {MAX_FAILURES_IN_A_ROW} failures in a row; stopping with "
                   f"{stats['left']} show(s) left (the database or TMDB is not answering).")
+            stopped = True
             break
+    if stopped:
+        counts = {**dict.fromkeys(POSTER_KEYS, 0), "wanted": len(posters), "left": len(posters)}
+        if posters:
+            print(f"{prefix} Season posters: the walk stopped on its failures; none copied, "
+                  f"{len(posters)} poster(s) left.")
+    else:
+        counts = copy_posters(db, posters, lambda: clock() - started >= budget_min * 60, prefix)
+    print(posters_line(prefix, counts))
     return stats
 
 

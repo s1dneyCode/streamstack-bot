@@ -35,7 +35,19 @@ reach the database every night.
      errors= and the EPISODES line follows it; no line carries the api_key;
   E7 backfills.yml carries `episodes` once, just above renamed-providers, and
      its job runs python -m bot.episodes with the three secrets on that step
-     only.
+     only;
+  E8 the season posters (RUN B5.29): one show with a season of each kind (31
+     August, 1 September, no date, season 0, no poster on TMDB, one of the other
+     writers', one of ours with the same file, one of ours with another file, a
+     new season): exactly the right ones are downloaded, under their key and a
+     year of cache, with no request added; every other column of every season
+     is untouched; the stored addresses end in '?'; a second run downloads and
+     writes nothing;
+  E9 every detail is asked before the first poster; a failed download, upload
+     and UPDATE each leave the season as it was, with errors=0, and the next
+     poster is copied; ten in a row stop the posters; the budget and the 25
+     failures copy none; a season whose insert failed gets none; no line
+     carries a key.
 
 Fakes only: a database whose tables are lists (every select, upsert, update
 and rpc recorded in order; a select answers only the columns it asks for, as
@@ -60,6 +72,7 @@ from unittest import mock
 import requests
 
 from bot import episodes as mod
+from bot import migrate_images
 from bot.supabase_client import SupabaseClient
 from tests import test_regional_sites as nightly
 from tests.test_backfill_dark_logos import _job
@@ -327,6 +340,50 @@ class _Clock:
 
     def tick(self, _tmdb_id):
         self.now += self.step
+
+
+# ── the season posters (RUN B5.29) ────────────────────────────────────────────
+
+CDN = "https://project.supabase.invalid/storage/v1/object/public/media-images/"
+W500 = "https://image.tmdb.org/t/p/w500/"
+YEAR = 31536000
+
+
+class _PosterDb(_Db):
+    """The REAL SupabaseClient over the fake tables; Storage recorded, its
+    address ending in '?' as the stored ones do."""
+
+    def __init__(self, store, events, refused_uploads=()):
+        super().__init__(store)
+        self.events, self.refused_uploads, self.uploads = events, set(refused_uploads), []
+
+    def upload_image(self, bucket, path, image_bytes, content_type="image/jpeg", cache_seconds=None):
+        self.uploads.append((bucket, path, image_bytes, cache_seconds))
+        self.events.append(("upload", path))
+        return None if path in self.refused_uploads else CDN + path + "?"
+
+
+def _pdetail(seasons):
+    """A /tv/{id} answer whose seasons carry their poster_path: (number, count, air, poster_path)."""
+    return {"seasons": [{"season_number": n, "episode_count": c, "air_date": a, "name": f"Season {n}",
+                         "poster_path": p} for n, c, a, p in seasons],
+            "last_episode_to_air": None, "next_episode_to_air": None}
+
+
+def _poster_show(media_id, tmdb_id, title, popularity, seasons):
+    """A show, its stored seasons (none with a poster, none to read) and its detail: (number, air, file)."""
+    return (_show(media_id, tmdb_id, title, popularity=popularity, runtime=30),
+            [_season(f"s-{media_id}-{n}", media_id, n, 8, air) for n, air, _ in seasons],
+            _pdetail([(n, 8, air, file) for n, air, file in seasons]))
+
+
+def _poster_run(db, tmdb, events, broken=(), budget_min=60, clock=None, prefix="[BOT]"):
+    def download(url):
+        events.append(("download", url))
+        return None if url in broken else b"jpeg-" + url.rsplit("/", 1)[-1].encode()
+
+    with mock.patch.object(migrate_images, "download_image", download):
+        return _run(db, tmdb, budget_min=budget_min, clock=clock, prefix=prefix)
 
 
 # ── the cases ─────────────────────────────────────────────────────────────────
@@ -707,6 +764,168 @@ class EpisodesTest(unittest.TestCase):
         for name in ("full_backfill_update.yml", "full_backfill_new.yml", "full_backfill_after_bulkimport.yml"):
             self.assertNotIn("bot.episodes", (WORKFLOWS / name).read_text(encoding="utf-8"))
         self.assertNotIn("\n  schedule:", text)
+
+    def test_e8_a_new_season_gets_its_poster_and_only_the_right_ones_are_copied(self):
+        held = CDN + "seasons/1399/"
+        store = _Store(media=[_show("m-p", 1399, "Posters", popularity=50.0, runtime=50)],
+                       seasons=[_season("s-0", "m-p", 0, 2, "2026-10-01"),                       # season 0
+                                _season("s-1", "m-p", 1, 8, "2026-08-31"),                       # 31 August
+                                _season("s-2", "m-p", 2, 8, "2026-09-01"),                       # 1 September
+                                _season("s-3", "m-p", 3, 0, None),                               # no date
+                                _season("s-4", "m-p", 4, 8, "2026-10-01"),                       # no poster on TMDB
+                                _season("s-5", "m-p", 5, 8, "2026-10-15", poster=held + "5.jpg?"),   # the other writers'
+                                _season("s-6", "m-p", 6, 8, "2026-11-01", poster=held + "6-sixth.jpg?"),   # ours, same file
+                                _season("s-7", "m-p", 7, 8, "2026-11-15", poster=held + "7-oldseventh.jpg?")])  # another
+        tmdb = _Tmdb(details={1399: _pdetail([(0, 2, "2026-10-01", "/zero.jpg"), (1, 8, "2026-08-31", "/first.jpg"),
+                                              (2, 8, "2026-09-01", "/second.jpg"), (3, 0, None, "/third.jpg"),
+                                              (4, 8, "2026-10-01", None), (5, 8, "2026-10-15", "/fifth.jpg"),
+                                              (6, 8, "2026-11-01", "/sixth.jpg"),
+                                              (7, 8, "2026-11-15", "/newseventh.jpg"),
+                                              (8, 2, day(30), "/eighth.jpg")])},           # a new season, to come
+                     seasons={(1399, 8): _answer(8, day(30), [(1, "One", day(30), None), (2, "Two", day(37), None)])})
+        before = copy.deepcopy(store.tables["media_seasons"])
+        events = []
+        db = _PosterDb(store, events)
+
+        stats, out = _poster_run(db, tmdb, events)
+
+        self.assertEqual(stats, _counts(shows=1, seasons_read=1, new_seasons=1, new_episodes=2), out)
+        self.assertEqual(tmdb.asked, ["/tv/1399", "/tv/1399/season/8"])
+        self.assertEqual([e for e in events if e[0] == "download"],
+                         [("download", W500 + "second.jpg"), ("download", W500 + "newseventh.jpg"),
+                          ("download", W500 + "eighth.jpg")])
+        self.assertEqual(db.uploads, [("media-images", "seasons/1399/2-second.jpg", b"jpeg-second.jpg", YEAR),
+                                      ("media-images", "seasons/1399/7-newseventh.jpg", b"jpeg-newseventh.jpg", YEAR),
+                                      ("media-images", "seasons/1399/8-eighth.jpg", b"jpeg-eighth.jpg", YEAR)])
+        expected = copy.deepcopy(before)
+        expected[2]["poster_url"] = CDN + "seasons/1399/2-second.jpg?"
+        expected[7]["poster_url"] = CDN + "seasons/1399/7-newseventh.jpg?"
+        self.assertEqual(store.tables["media_seasons"][:8], expected)
+        self.assertEqual(store.tables["media_seasons"][8:],
+                         [{"id": "media_seasons-new-1", "media_id": "m-p", "season_number": 8, "name": "Season 8",
+                           "episode_count": 2, "air_date": day(30),
+                           "poster_url": CDN + "seasons/1399/8-eighth.jpg?", "vote_average": None}])
+        self.assertEqual([(w[2], w[3]) for w in store.writes() if w[:2] == ("update", "media_seasons")
+                          and "poster_url" in w[2]],
+                         [({"poster_url": CDN + f"seasons/1399/{key}.jpg?"},
+                           (("media_id", "eq", "m-p"), ("season_number", "eq", number)))
+                          for number, key in ((2, "2-second"), (7, "7-newseventh"), (8, "8-eighth"))])
+        lines = out.splitlines()
+        self.assertIn("[BOT] SEASON_POSTERS wanted=3 written=3 failed=0 left=0", lines)
+        self.assertEqual(sum(line.startswith("[BOT] SEASON_POSTERS ") for line in lines), 1)
+        self.assertEqual(mod.STAT_KEYS, ("shows", "seasons_read", "new_seasons", "new_episodes", "changed_episodes",
+                                         "missing", "errors", "left"))
+
+        store.log.clear()
+        events.clear()
+        db.uploads.clear()
+        tmdb.asked.clear()
+        again, out = _poster_run(db, tmdb, events)
+
+        self.assertEqual(again, _counts(shows=1), out)
+        self.assertEqual((events, db.uploads, store.writes()), ([], [], []))
+        self.assertEqual(tmdb.asked, ["/tv/1399"])
+        self.assertIn("[BOT] SEASON_POSTERS wanted=0 written=0 failed=0 left=0", out.splitlines())
+
+    def test_e9_the_posters_come_after_the_walk_and_never_fail_it(self):
+        def keyless(out):
+            for key in ("fake-supabase-key", "fake-tmdb-key", "apikey", "api_key"):
+                self.assertNotIn(key, out)
+
+        def stored(*shows):
+            media, seasons, details = [], [], {}
+            for m, s, d in shows:
+                media.append(m)
+                seasons += s
+                details[m["tmdb_id"]] = d
+            return media, seasons, details
+
+        # every detail first, then the posters, the most popular show first; a failed download, upload and
+        # UPDATE each leave the season as it was, never an error, and the next poster is copied
+        media, seasons, details = stored(
+            _poster_show("m-a", 501, "Alpha", 30.0, [(1, "2026-10-01", "/a1.jpg"), (2, "2026-11-01", "/a2.jpg")]),
+            _poster_show("m-b", 502, "Bravo", 20.0, [(1, "2026-10-01", "/b1.jpg")]),
+            _poster_show("m-c", 503, "Charlie", 10.0, [(1, "2026-12-01", "/c1.jpg")]))
+        store = _Store(media=media, seasons=seasons)
+        store.refuse = lambda op, table, filters: (op == "update" and table == "media_seasons"
+                                                   and ("media_id", "eq", "m-b") in filters)
+        before = copy.deepcopy(store.tables["media_seasons"])
+        events = []
+        tmdb = _Tmdb(details=details, on_detail=lambda tmdb_id: events.append(("detail", tmdb_id)))
+        db = _PosterDb(store, events, refused_uploads={"seasons/501/2-a2.jpg"})
+
+        stats, out = _poster_run(db, tmdb, events, broken={W500 + "a1.jpg"})
+
+        self.assertEqual(stats, _counts(shows=3), out)
+        self.assertEqual(events, [("detail", 501), ("detail", 502), ("detail", 503),
+                                  ("download", W500 + "a1.jpg"),
+                                  ("download", W500 + "a2.jpg"), ("upload", "seasons/501/2-a2.jpg"),
+                                  ("download", W500 + "b1.jpg"), ("upload", "seasons/502/1-b1.jpg"),
+                                  ("download", W500 + "c1.jpg"), ("upload", "seasons/503/1-c1.jpg")])
+        expected = copy.deepcopy(before)
+        expected[3]["poster_url"] = CDN + "seasons/503/1-c1.jpg?"
+        self.assertEqual(store.tables["media_seasons"], expected)
+        self.assertIn("[BOT] SEASON_POSTERS wanted=4 written=1 failed=3 left=0", out.splitlines())
+        for label in ("«Alpha» tv/501 season 1", "«Alpha» tv/501 season 2", "«Bravo» tv/502 season 1"):
+            self.assertEqual(sum(label in line and "poster" in line for line in out.splitlines()), 1, out)
+        keyless(out)
+
+        # ten failures in a row stop the posters; a success between them starts the count again
+        media, seasons, details = stored(_poster_show("m-t", 600, "Twenty-One", 5.0,
+                                                      [(n, "2026-10-01", f"/t{n}.jpg") for n in range(1, 22)]))
+        store = _Store(media=media, seasons=seasons)
+        events = []
+        db = _PosterDb(store, events)
+        stats, out = _poster_run(db, _Tmdb(details=details), events,
+                                 broken={W500 + f"t{n}.jpg" for n in range(1, 21) if n != 10})
+        self.assertEqual(stats, _counts(shows=1), out)
+        self.assertEqual([e[1] for e in events if e[0] == "download"], [W500 + f"t{n}.jpg" for n in range(1, 21)])
+        self.assertEqual([path for _, path, _, _ in db.uploads], ["seasons/600/10-t10.jpg"])
+        self.assertIn("[BOT] SEASON_POSTERS wanted=21 written=1 failed=19 left=1", out.splitlines())
+        self.assertIn("10 failures in a row", out)
+        keyless(out)
+
+        # the walk's budget covers the posters: a walk that spent it copies none
+        media, seasons, details = stored(*(_poster_show(f"m-{i}", 700 + i, f"Show {i}", 50.0 - i,
+                                                        [(1, "2026-10-01", f"/s{i}.jpg")]) for i in range(5)))
+        clock = _Clock(25)
+        events = []
+        db = _PosterDb(_Store(media=media, seasons=seasons), events)
+        stats, out = _poster_run(db, _Tmdb(details=details, on_detail=clock.tick), events, budget_min=60,
+                                 clock=clock)
+        self.assertEqual(stats, _counts(shows=3, left=2), out)
+        self.assertEqual((events, db.uploads), ([], []))
+        self.assertIn("[BOT] SEASON_POSTERS wanted=3 written=0 failed=0 left=3", out.splitlines())
+
+        # a walk stopped by its 25 failures copies none
+        media, seasons, details = stored(*(_poster_show(f"m-{i}", 800 + i, f"Show {i}", 50.0 - i,
+                                                        [(1, "2026-10-01", f"/f{i}.jpg")]) for i in range(26)))
+        events = []
+        db = _PosterDb(_Store(media=media, seasons=seasons), events)
+        stats, out = _poster_run(db, _Tmdb(details=details, fail={801 + i for i in range(25)}), events)
+        self.assertEqual(stats, _counts(shows=26, errors=25), out)
+        self.assertIn("25 failures in a row", out)
+        self.assertEqual((events, db.uploads), ([], []))
+        self.assertIn("[BOT] SEASON_POSTERS wanted=1 written=0 failed=0 left=1", out.splitlines())
+        keyless(out)
+
+        # a season whose insert failed gets no poster; the stored one beside it does
+        media, seasons, details = stored(_poster_show("m-n", 900, "November", 5.0, [(1, "2026-10-01", "/n1.jpg")]))
+        details[900]["seasons"].append({"season_number": 2, "episode_count": 1, "air_date": "2026-11-01",
+                                        "name": "Season 2", "poster_path": "/n2.jpg"})
+        store = _Store(media=media, seasons=seasons)
+        store.fail_upserts["media_seasons"] = 1
+        events = []
+        db = _PosterDb(store, events)
+        tmdb = _Tmdb(details=details, seasons={(900, 2): _answer(2, "2026-11-01", [(1, "One", "2026-11-01", 30)])})
+        stats, out = _poster_run(db, tmdb, events, prefix="[EPISODES]")
+        self.assertEqual(stats, _counts(shows=1, seasons_read=1, errors=1), out)
+        self.assertEqual(store.rows("media_seasons", season_number=2), [])
+        self.assertEqual([e for e in events if e[0] == "download"], [("download", W500 + "n1.jpg")])
+        self.assertEqual([path for _, path, _, _ in db.uploads], ["seasons/900/1-n1.jpg"])
+        self.assertIn("[EPISODES] SEASON_POSTERS wanted=1 written=1 failed=0 left=0", out.splitlines())
+        keyless(out)
+
 
 
 if __name__ == "__main__":

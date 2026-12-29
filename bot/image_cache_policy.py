@@ -12,6 +12,7 @@ the TMDb-file keys a year. This module is the one table for every key:
         posters/<tmdb_id>/<stem>.jpg      migrate_images.refresh_poster
         posters-hd/<tmdb_id>/<stem>.jpg   posters_hd
         tmdb/w<size>/<file>               tmdb_mirror
+        seasons/<tmdb_id>/<season>-<stem>.jpg   episodes (B5.29)
   - a key that names a SLOT — the bytes under it can change (backfill_seasons
     re-uploads every active show's) — 7 days (SEVEN_DAYS_CACHE_SECONDS,
     Fran's number, 22/11: a changed image is at most a week stale on a
@@ -39,6 +40,7 @@ _SHAPES = (
     (re.compile(rf"posters/\d+/{_SEGMENT}\.jpg"), ONE_YEAR_CACHE_SECONDS),
     (re.compile(rf"posters-hd/\d+/{_SEGMENT}\.jpg"), ONE_YEAR_CACHE_SECONDS),
     (re.compile(rf"tmdb/w\d+/{_SEGMENT}"), ONE_YEAR_CACHE_SECONDS),
+    (re.compile(rf"seasons/\d+/\d+-{_SEGMENT}\.jpg"), ONE_YEAR_CACHE_SECONDS),
     (re.compile(r"posters/\d+\.jpg"), SEVEN_DAYS_CACHE_SECONDS),
     (re.compile(r"carousels/\d+/\d+\.jpg"), SEVEN_DAYS_CACHE_SECONDS),
     (re.compile(r"seasons/\d+/\d+\.jpg"), SEVEN_DAYS_CACHE_SECONDS),
