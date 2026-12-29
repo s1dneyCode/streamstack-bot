@@ -16,25 +16,35 @@ resized — with the content type the CDN answered.
 
 The ledger: public.tmdb_image_mirror (migration tmdb_image_mirror, Claude's)
 holds one row per (size, file) copied ('ok', with its bytes) or answered 404
-('missing', so it is not asked every hour). Two RPCs read for the script:
-  - tmdb_mirror_titles(p_after, p_limit) — media rows after p_after in id
-    order, tmdb_missing_at null, each with the distinct profile_path of its
-    credits;
-  - tmdb_mirror_missing(p_size, p_files) — which of up to 1000 files the
-    ledger does not hold yet.
+('missing', so it is not asked again).
 
-THE SWEEP is stateless: every run starts from the first page and walks the
-catalogue in pages of PAGE_TITLES by the last id, asking the ledger which of
-each page's files are new. A page already copied costs a few cheap calls; there
-is no cursor to keep. Per page: the wanted files, deduplicated (a logo whose
-URL is not TMDb's w500 is counted `skipped_size` and never fetched); the
-missing question per size in chunks of MISSING_CHUNK; each missing file
-fetched and uploaded by a pool of workers (one Supabase client per worker
-thread: the shared client builds its storage client lazily, without a lock);
-then the page's ledger rows, upserted on (size, file) in chunks of
-LEDGER_CHUNK. The RPCs and the ledger stay on the main thread. A run that dies
-after a page's uploads and before its ledger write uploads those files again
-next time — an upsert of the same bytes: harmless.
+WHAT A RUN ASKS (B5.27): ONE call, tmdb_mirror_pending(p_limit) (migration
+tmdb_mirror_pending, Claude's), with the run's file cap as p_limit. It answers
+at most three rows, one per size with something new: size ('w1280', 'w500',
+'w185'), total (how many paths the ledger does not hold, also beyond p_limit)
+and paths (the first p_limit of them, as they are stored: "/abc.jpg", or a
+logo's whole URL). A logo at another size than w500 is always among the paths
+of w500. No row: nothing new. The paths come as an array because PostgREST
+returns at most 1,000 rows a call. The server counts every title, a title TMDb
+no longer has included: its files are asked once, and a 404 goes to the ledger.
+Until B5.27 every run walked the catalogue from its first page through
+tmdb_mirror_titles and tmdb_mirror_missing (about 4,900 calls and 8.4 GB read
+from disk), nearly always to find nothing: from 26/10 to 29/12 those two calls
+read 1,390 GB, 78 % of all the database read from disk. They stay on the
+server; this module never calls them.
+
+The answer becomes (size, file) in SIZES' order, each once: a logo whose URL
+is not TMDb's w500 is counted `skipped_size` and never fetched; a name the
+ledger cannot hold is an error, never fetched. The files are fetched and
+uploaded by a pool of workers (one Supabase client per worker thread: the
+shared client builds its storage client lazily, without a lock), a chunk at a
+time, the budget and the cap checked between chunks. The ledger rows are
+upserted on (size, file) every LEDGER_CHUNK files and once at the end,
+whatever ended the run (the budget, the cap, the breaker). The call and the
+ledger stay on the main thread. A run that dies between an upload and its
+ledger write uploads that file again next time — an upsert of the same bytes:
+harmless. A failed file records nothing and comes back in the next run's
+answer; a run never asks twice.
 
 Outcomes per file (posters_hd.fetch_image, B5.3's split): OK → uploaded, then
 ledgered 'ok'; MISSING (404) → ledgered 'missing', no upload; ERROR (a
@@ -42,20 +52,27 @@ timeout, a 5xx, anything else), a content type this mirror does not keep, or
 a failed upload → nothing recorded, asked again next run.
 
 A time budget (TMDB_MIRROR_TIME_BUDGET_MIN, default 25, at most 80) and a
-file cap (TMDB_MIRROR_MAX_FILES, default 20,000) end a run with its SUMMARY;
-the next run continues where the ledger says.
+file cap (TMDB_MIRROR_MAX_FILES, default 20,000, also the call's p_limit) end
+a run with its SUMMARY; the next run's answer holds what this one left.
 
-FAILS FAST if the server has no RPC or ledger yet (PGRST202, 42883, 42P01,
-PGRST205): one line naming the migration, exit 1. A missing RPC is met
-before any upload; a ledger table missing only at the write (the RPCs there)
-stops after that page's uploads, which the next run uploads again. Any other
-failure of an RPC or of the ledger write (after the house's retry of the
-transient ones) stops the run with what landed: its line (the error's kind and
-code), the SUMMARY, exit 1. So do ERRORS_IN_A_ROW_MAX failed files in a row:
-the CDN or Storage is down.
+FAILS FAST if the server has no function or ledger yet (PGRST202, 42883,
+42P01, PGRST205): one line naming the migration of what is missing —
+tmdb_mirror_pending for the call, tmdb_image_mirror for the ledger — exit 1. A
+missing function is met before any upload; a ledger table missing only at a
+write stops after the uploads before it, which the next run uploads again. Any
+other failure of the call or of the ledger write (after the house's retry of
+the transient ones) stops the run with what landed: its line (the error's kind
+and code), the SUMMARY, exit 1. So do ERRORS_IN_A_ROW_MAX failed files in a
+row: the CDN or Storage is down.
 
-It never writes media or media_credits (it reads them through the RPC), and
-never deletes a file or a ledger row.
+The SUMMARY: pending (every path the server holds, also beyond p_limit),
+copied, missing, errors, skipped_size, the copies per size, bytes_uploaded,
+avg_kb, files_per_s, budget_hit and left (what this run did not attempt: the
+paths beyond p_limit and the files the budget or the cap left). budget_hit is
+1 whenever left is above 0, unless the breaker or a failed call ended the run.
+
+It never writes media or media_credits (it reads them through the server's
+function), and never deletes a file or a ledger row.
 
 Logs: an error line of this module names the size and the error's kind or
 HTTP status — never a file, a title, a person or a URL — at most
@@ -89,9 +106,7 @@ CDN_BASE = "https://image.tmdb.org/t/p/"
 BACKDROP_SIZE, LOGO_SIZE, PROFILE_SIZE = "w1280", "w500", "w185"
 SIZES = (BACKDROP_SIZE, LOGO_SIZE, PROFILE_SIZE)
 CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/svg+xml", "image/webp"})
-PAGE_TITLES = 200              # tmdb_mirror_titles serves at most 500 a call
-MISSING_CHUNK = 1000           # tmdb_mirror_missing reads at most 1000 files, and max-rows is 1000
-LEDGER_CHUNK = 500
+LEDGER_CHUNK = 500             # rows a ledger write holds: every 500 files at most, and once at the end
 # Files handed to the pool between two budget checks, per worker. The last
 # chunk in flight when the budget runs out is the overshoot: at worst every
 # file a fetch timeout (posters_hd.FETCH_TIMEOUT_SECONDS, 30) and an upload
@@ -99,7 +114,6 @@ LEDGER_CHUNK = 500
 # so 80 + 3.3 + ≈ 3 of setup stays inside the job's 90.
 CHUNK_PER_WORKER = 4
 UPLOAD_TIMEOUT_SECONDS = 20
-PROGRESS_EVERY_PAGES = 25
 ERROR_LINES_MAX = 20
 # This many failed files in a row (every outcome but a copy or a 404) means
 # the CDN or Storage is down: the run stops with what landed, red, instead of
@@ -111,7 +125,9 @@ MAX_TMDB_MIRROR_WORKERS = 16
 DEFAULT_TMDB_MIRROR_TIME_BUDGET_MIN = 25
 MAX_TMDB_MIRROR_TIME_BUDGET_MIN = 80   # inside the job's 90 minutes
 DEFAULT_TMDB_MIRROR_MAX_FILES = 20000
-MIRROR_MIGRATION = "tmdb_image_mirror"
+PENDING_RPC = "tmdb_mirror_pending"
+PENDING_MIGRATION = "tmdb_mirror_pending"   # the call's migration (B5.27)
+MIRROR_MIGRATION = "tmdb_image_mirror"      # the ledger's
 LEDGER_TABLE = "tmdb_image_mirror"
 _RPC_ATTEMPTS, _RPC_RETRY_DELAYS = 3, (2, 4)   # the house's transient retry (supabase_client)
 _MISSING_CODES = {"PGRST202", "42883", "42P01", "PGRST205"}
@@ -169,38 +185,40 @@ def storable(file: str) -> bool:
     return 5 <= len(file) <= 120 and "/" not in file and "?" not in file
 
 
-def wanted_files(rows: list[dict]) -> tuple[dict[str, list[str]], int, list[str]]:
-    """A page's files per size, deduplicated in their first order; how many
-    logos are at another size than w500; the size of each name the ledger
-    cannot hold (never fetched)."""
-    wanted = {size: {} for size in SIZES}
-    skipped, unstorable = 0, []
-
-    def add(size, file):
-        if not file:
-            return
-        if storable(file):
-            wanted[size].setdefault(file, None)
-        else:
-            unstorable.append(size)
-
-    for row in rows:
-        add(BACKDROP_SIZE, file_of(row.get("backdrop_path")))
-        if row.get("title_logo_url"):
-            size, file = logo_file(row["title_logo_url"])
+def pending_files(rows) -> tuple[int, int, list[tuple[str, str]], int, list[str]]:
+    """tmdb_mirror_pending's answer as work: how many paths the server holds
+    (also beyond p_limit) and how many it sent; the (size, file) to fetch, in
+    SIZES' order, each once; how many logos are at another size than w500
+    (never fetched); the size of each name the ledger cannot hold (never
+    fetched)."""
+    by_size = {row.get("size"): row for row in rows or [] if isinstance(row, dict)}
+    pending = sent = skipped = 0
+    todo: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    unstorable: list[str] = []
+    for size in SIZES:
+        row = by_size.get(size) or {}
+        paths = row.get("paths") or []
+        pending += int(row.get("total") or 0)
+        sent += len(paths)
+        for path in paths:
+            if not path:
+                continue   # today's rule: an empty value names no file, and is not counted
             if size == LOGO_SIZE:
-                add(LOGO_SIZE, file)
+                at, file = logo_file(path)
+                if at != LOGO_SIZE:
+                    skipped += 1
+                    continue
             else:
-                skipped += 1
-        for path in row.get("profile_paths") or ():
-            add(PROFILE_SIZE, file_of(path))
-    return {size: list(files) for size, files in wanted.items()}, skipped, unstorable
-
-
-def _texts(data) -> list[str]:
-    """A setof-text RPC's answer, as PostgREST hands it back: strings, or
-    one-column rows."""
-    return [item if isinstance(item, str) else next(iter(item.values())) for item in data or []]
+                file = file_of(path)
+            if not file or (size, file) in seen:
+                continue
+            seen.add((size, file))
+            if storable(file):
+                todo.append((size, file))
+            else:
+                unstorable.append(size)
+    return pending, sent, todo, skipped, unstorable
 
 
 def _call(what: str, fn, sleep):
@@ -221,16 +239,6 @@ def _call(what: str, fn, sleep):
             print(f"[TMDB_MIRROR] {what} failed ({type(exc).__name__}, attempt {attempt} of {_RPC_ATTEMPTS}) — "
                   f"retrying in {delay} s", flush=True)
             sleep(delay)
-
-
-def ask_missing(db, size: str, files: list[str], sleep) -> list[str]:
-    """The files of *size* the ledger does not hold, asked in chunks of MISSING_CHUNK."""
-    missing: list[str] = []
-    for i in range(0, len(files), MISSING_CHUNK):
-        chunk = files[i:i + MISSING_CHUNK]
-        missing.extend(_texts(_call("tmdb_mirror_missing", lambda: db.client.rpc(
-            "tmdb_mirror_missing", {"p_size": size, "p_files": chunk}).execute().data, sleep)))
-    return missing
 
 
 def _content_type(raw: str | None) -> str:
@@ -256,7 +264,7 @@ def copy_file(uploader, size: str, file: str, fetch) -> FileCopy:
 
 
 def write_ledger(db, results: list[FileCopy], sleep) -> int:
-    """The ledger rows of a page's copies and 404s, upserted on (size, file)
+    """The ledger rows of these copies and 404s, upserted on (size, file)
     in chunks of LEDGER_CHUNK. Errors are not recorded."""
     rows = [{"size": r.size, "file": r.file, "status": "ok" if r.outcome == COPIED else "missing",
              "bytes": r.nbytes if r.outcome == COPIED else None}
@@ -271,15 +279,16 @@ def write_ledger(db, results: list[FileCopy], sleep) -> int:
 def run(db, *, make_uploader, fetch=requests.get, clock, workers: int = DEFAULT_TMDB_MIRROR_WORKERS,
         budget_min: int = DEFAULT_TMDB_MIRROR_TIME_BUDGET_MIN, max_files: int = DEFAULT_TMDB_MIRROR_MAX_FILES,
         sleep=time.sleep) -> dict:
-    """One sweep: every page of tmdb_mirror_titles, until the last page, the
-    time budget on *clock* (aware UTC) or *max_files* attempted. *make_uploader*
-    builds the Supabase client a worker thread uploads with (one per thread)."""
-    stats = {"pages": 0, "titles": 0, "wanted": 0, "already": 0, COPIED: 0, MISSING: 0, "errors": 0,
-             "skipped_size": 0, BACKDROP_SIZE: 0, LOGO_SIZE: 0, PROFILE_SIZE: 0, "bytes_uploaded": 0,
-             "budget_hit": 0, "sweep_done": 0, "failed": None}
+    """One run: ONE call to tmdb_mirror_pending for what is new (at most
+    *max_files* paths a size), then those files copied until the time budget
+    on *clock* (aware UTC) or *max_files* attempted. *make_uploader* builds the
+    Supabase client a worker thread uploads with (one per thread)."""
+    stats = {"pending": 0, COPIED: 0, MISSING: 0, "errors": 0, "skipped_size": 0, BACKDROP_SIZE: 0,
+             LOGO_SIZE: 0, PROFILE_SIZE: 0, "bytes_uploaded": 0, "budget_hit": 0, "left": 0, "failed": None}
     started = clock()
     deadline = started.timestamp() + budget_min * 60
     attempted, printed, in_a_row = 0, 0, 0
+    unsent, todo, unwritten = 0, [], []
     local = threading.local()
 
     def uploader():
@@ -289,10 +298,7 @@ def run(db, *, make_uploader, fetch=requests.get, clock, workers: int = DEFAULT_
         return client
 
     def out_of_budget() -> bool:
-        if clock().timestamp() < deadline and attempted < max_files:
-            return False
-        stats["budget_hit"] = 1
-        return True
+        return clock().timestamp() >= deadline or attempted >= max_files
 
     def error(reason: str, size: str) -> None:
         nonlocal printed
@@ -305,81 +311,59 @@ def run(db, *, make_uploader, fetch=requests.get, clock, workers: int = DEFAULT_
 
     print(f"[TMDB_MIRROR] Mirroring TMDb images ({BACKDROP_SIZE} backdrops, {LOGO_SIZE} logos, {PROFILE_SIZE} photos) "
           f"with {workers} worker(s), for at most {budget_min} min or {max_files} file(s)...", flush=True)
-    after = None
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            while not out_of_budget():
-                rows = _call("tmdb_mirror_titles", lambda: db.client.rpc(
-                    "tmdb_mirror_titles", {"p_after": after, "p_limit": PAGE_TITLES}).execute().data or [], sleep)
-                if not rows:
-                    stats["sweep_done"] = 1
-                    break
-                stats["pages"] += 1
-                stats["titles"] += len(rows)
-                wanted, skipped, unstorable = wanted_files(rows)
-                stats["skipped_size"] += skipped
-                for size in unstorable:
-                    error("a file name the ledger cannot hold", size)
-                todo = []
-                for size in SIZES:
-                    files = wanted[size]
-                    stats["wanted"] += len(files)
-                    missing = ask_missing(db, size, files, sleep) if files else []
-                    stats["already"] += len(files) - len(missing)
-                    todo.extend((size, f) for f in missing)
-
-                results: list[FileCopy] = []
+        rows = _call(PENDING_RPC, lambda: db.client.rpc(
+            PENDING_RPC, {"p_limit": max_files}).execute().data or [], sleep)
+        pending, sent, todo, skipped, unstorable = pending_files(rows)
+        stats["pending"], stats["skipped_size"] = pending, skipped
+        unsent = max(0, pending - sent)
+        for size in unstorable:
+            error("a file name the ledger cannot hold", size)
+        if todo:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 step = max(1, workers * CHUNK_PER_WORKER)
-                broken = False
                 for i in range(0, len(todo), step):
                     if out_of_budget():
                         break
                     chunk = todo[i:i + min(step, max_files - attempted)]
                     attempted += len(chunk)
-                    done = list(pool.map(lambda sf: copy_file(uploader, sf[0], sf[1], fetch), chunk))
-                    results.extend(done)
-                    for r in done:
+                    for r in list(pool.map(lambda sf: copy_file(uploader, sf[0], sf[1], fetch), chunk)):
                         in_a_row = in_a_row + 1 if r.outcome == ERROR else 0
+                        if r.outcome == COPIED:
+                            stats[COPIED] += 1
+                            stats[r.size] += 1
+                            stats["bytes_uploaded"] += r.nbytes
+                            unwritten.append(r)
+                        elif r.outcome == MISSING:
+                            stats[MISSING] += 1
+                            unwritten.append(r)
+                        else:
+                            error(r.reason, r.size)
+                    while len(unwritten) >= LEDGER_CHUNK:
+                        write_ledger(db, unwritten[:LEDGER_CHUNK], sleep)
+                        del unwritten[:LEDGER_CHUNK]
+                        print(f"[TMDB_MIRROR] progress: {attempted} of {len(todo)} file(s) attempted — "
+                              f"copied {stats[COPIED]}, missing {stats[MISSING]}, errors {stats['errors']}", flush=True)
                     if in_a_row >= ERRORS_IN_A_ROW_MAX:
-                        broken = True   # the CDN or Storage is down: every file costs a timeout, and a line
+                        stats["failed"] = "files"   # the CDN or Storage is down: every file costs a timeout, and a line
+                        print(f"[TMDB_MIRROR] ERROR: {ERRORS_IN_A_ROW_MAX} files in a row failed — the CDN or Storage "
+                              "is down; stopping with what landed (the next run asks again)", flush=True)
                         break
-                cut = not broken and len(results) < len(todo)   # the budget or the file cap left part of this page
-                if cut:
-                    stats["budget_hit"] = 1
-                for r in results:
-                    if r.outcome == COPIED:
-                        stats[COPIED] += 1
-                        stats[r.size] += 1
-                        stats["bytes_uploaded"] += r.nbytes
-                    elif r.outcome == MISSING:
-                        stats[MISSING] += 1
-                    else:
-                        error(r.reason, r.size)
-                write_ledger(db, results, sleep)
-                if stats["pages"] % PROGRESS_EVERY_PAGES == 0:
-                    print(f"[TMDB_MIRROR] progress: {stats['pages']} page(s), {stats['titles']} title(s) — "
-                          f"copied {stats[COPIED]}, missing {stats[MISSING]}, errors {stats['errors']}", flush=True)
-                if broken:
-                    stats["failed"] = "files"
-                    print(f"[TMDB_MIRROR] ERROR: {ERRORS_IN_A_ROW_MAX} files in a row failed — the CDN or Storage is "
-                          "down; stopping with what landed (the next run asks again)", flush=True)
-                    break
-                if cut or stats["budget_hit"]:
-                    break
-                if len(rows) < PAGE_TITLES:
-                    stats["sweep_done"] = 1
-                    break
-                after = rows[-1]["id"]
+        write_ledger(db, unwritten, sleep)   # the end, whatever ended the run: the budget, the cap, the breaker
+        unwritten = []
     except _Stop as stop:
         if stop.missing:
+            migration = PENDING_MIGRATION if stop.what == PENDING_RPC else MIRROR_MIGRATION
             print(f"[TMDB_MIRROR] ERROR: the server has no public.{stop.what} (or what it reads) — apply migration "
-                  f"{MIRROR_MIGRATION} before this code runs.", flush=True)
+                  f"{migration} before this code runs.", flush=True)
             sys.exit(1)
         stats["failed"] = stop.what
         code = getattr(stop.exc, "code", None)
         kind = f"{type(stop.exc).__name__} {code}" if code else type(stop.exc).__name__
         print(f"[TMDB_MIRROR] ERROR: {stop.what} failed ({kind}); stopping with what landed", flush=True)
-    if stats["budget_hit"]:
+    stats["left"] = unsent + len(todo) - attempted
+    if stats["left"] > 0 and not stats["failed"]:
+        stats["budget_hit"] = 1
         print(f"[TMDB_MIRROR] budget reached ({budget_min} min or {max_files} file(s)) — stopping; "
               "the next run continues where the ledger says", flush=True)
 
@@ -388,11 +372,10 @@ def run(db, *, make_uploader, fetch=requests.get, clock, workers: int = DEFAULT_
     avg_kb = f"{stats['bytes_uploaded'] / copied / 1024:.1f}" if copied else "-"
     per_s = f"{copied / elapsed:.1f}" if copied and elapsed > 0 else "-"
     print(
-        f"[TMDB_MIRROR] SUMMARY pages={stats['pages']} titles={stats['titles']} wanted={stats['wanted']} "
-        f"already={stats['already']} copied={copied} missing={stats[MISSING]} errors={stats['errors']} "
-        f"skipped_size={stats['skipped_size']} {BACKDROP_SIZE}={stats[BACKDROP_SIZE]} {LOGO_SIZE}={stats[LOGO_SIZE]} "
-        f"{PROFILE_SIZE}={stats[PROFILE_SIZE]} bytes_uploaded={stats['bytes_uploaded']} avg_kb={avg_kb} "
-        f"files_per_s={per_s} budget_hit={stats['budget_hit']} sweep_done={stats['sweep_done']}",
+        f"[TMDB_MIRROR] SUMMARY pending={stats['pending']} copied={copied} missing={stats[MISSING]} "
+        f"errors={stats['errors']} skipped_size={stats['skipped_size']} {BACKDROP_SIZE}={stats[BACKDROP_SIZE]} "
+        f"{LOGO_SIZE}={stats[LOGO_SIZE]} {PROFILE_SIZE}={stats[PROFILE_SIZE]} bytes_uploaded={stats['bytes_uploaded']} "
+        f"avg_kb={avg_kb} files_per_s={per_s} budget_hit={stats['budget_hit']} left={stats['left']}",
         flush=True,
     )
     return stats

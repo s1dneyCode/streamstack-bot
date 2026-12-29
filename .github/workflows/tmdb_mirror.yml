@@ -2,31 +2,39 @@
 # copied once to our own Storage — backdrops at w1280, title logos at w500,
 # cast and crew photos at w185 — at media-images/tmdb/{size}/{file}, under
 # TMDb's own file name, byte for byte, with a one-year cache (decided 27/10:
-# the app reads everything from our side). It reads media and media_credits
-# only through its RPCs, writes only its ledger, and never deletes a file.
-# Needs migration tmdb_image_mirror (public.tmdb_image_mirror and the RPCs
-# tmdb_mirror_titles / tmdb_mirror_missing) applied first: without it the
-# script stops at its first call, naming the migration, and uploads nothing.
-# When (B5.9): the first copy is complete (28/10: 275,300 files in the ledger,
-# 8,012 MB), so it no longer runs hourly. Every run sweeps the catalogue from
-# its first page, and a sweep with nothing new still costs ≈ 3,300 calls and
-# ≈ 50 MB of database egress (≈ 7 minutes) — hourly, ≈ 37 GB a month to find
-# nothing. A new image only comes from a workflow that writes one, so it runs
-# through workflow_run after each of them completes (whatever its conclusion:
-# a failed run may still leave rows to mirror), each listed by its title — the
-# nightly bot (Step 9's logos), the enrichment (logos, cast and crew), and the
-# backfill workflows (backdrops, logos, credits); once a day at 12:23 UTC as a
+# the app reads everything from our side). It reads the catalogue only
+# through the server, writes only its ledger (public.tmdb_image_mirror,
+# migration tmdb_image_mirror), and never deletes a file.
+# What a run asks (B5.27): ONE call, tmdb_mirror_pending (migration
+# tmdb_mirror_pending, Claude's), which answers one row per size with
+# something new: how many paths the ledger does not hold, and the first
+# max_files of them. Without it the script stops at that call, naming the
+# migration, and uploads nothing. Why it no longer walks: until B5.27 every
+# run swept the catalogue from its first page (about 4,900 calls and 8.4 GB
+# read from disk), nearly always to find nothing, and one started after
+# every Backfills run; from 26/10 to 29/12 its two calls read 1,390 GB, 78 %
+# of all the database read from disk, and Supabase warned that the disk was
+# strained. The one call reads about 57 MB in 0.3 s.
+# When: through workflow_run after each workflow that writes an image it
+# copies completes (whatever its conclusion: a failed run may still leave
+# rows to mirror), each listed by its name — the nightly bot (Step 9's
+# logos), the enrichment (logos, cast and crew, the title media), the two
+# full backfill sequences, and Backfills, but only after an option whose job
+# writes one: the run's title, "Backfills (option)", which backfills.yml's
+# run-name sets, must be in the job's list; once a day at 12:23 UTC as a
 # fallback, off the top of the hour and after the nightly chain (Coverage
 # Sweep at 10:00), so a dropped event or a skipped cron costs at most a day;
 # and on dispatch. An upstream Nightly Bot run started by a push or a pull
-# request only runs its tests, so it starts no sweep. One run at a time, and
-# one waiting: a later trigger replaces the waiting one, so the last sweep
-# always follows the last writer. A sweep with nothing new ends with copied=0
-# in its SUMMARY. A run stops itself at the time budget or the file cap,
-# inside the job's 90 minutes, and the next one continues where the ledger
-# says; a dispatch may ask up to 80 minutes (and a larger max_files). TMDb's
-# image CDN needs no key, so the job's only secrets are the two Supabase ones,
-# on the step that runs the script.
+# request only runs its tests, so it starts no run. One run at a time, and
+# one waiting: a later trigger replaces the waiting one, so the last run
+# always follows the last writer. A run with nothing new copies nothing and
+# ends with left=0 in its SUMMARY; its pending then counts only what is never
+# fetched (a logo at another size, a name the ledger cannot hold). A run
+# stops itself at the time budget or the file cap, inside the job's 90
+# minutes, and the next one copies what it left; a dispatch may ask up to 80
+# minutes (and a larger max_files). TMDb's image CDN needs no key, so the
+# job's only secrets are the two Supabase ones, on the step that runs the
+# script.
 name: TMDb Mirror
 
 on:
@@ -62,7 +70,8 @@ concurrency:
 jobs:
   tmdb-mirror:
     # After an upstream run only when it ran the bot: Nightly Bot on a push or a pull request runs its tests alone.
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch'
+    # After Backfills (B5.27) only when the run's title names an option whose job writes an image this job copies.
+    if: github.event_name != 'workflow_run' || ((github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch') && (!startsWith(github.event.workflow_run.display_title, 'Backfills (') || contains(fromJSON('["Backfills (credits)","Backfills (credits-order)","Backfills (title-logos)","Backfills (dark-logos)","Backfills (backdrops)","Backfills (cast-photos)","Backfills (cast-characters)","Backfills (mixed-titles)","Backfills (title-media)"]'), github.event.workflow_run.display_title)))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

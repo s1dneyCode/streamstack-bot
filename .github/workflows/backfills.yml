@@ -1,4 +1,6 @@
 name: Backfills
+# The run's title names its option, so TMDb Mirror starts only after one that writes an image it copies (B5.27).
+run-name: Backfills (${{ inputs.job }})
 
 on:
   workflow_dispatch:

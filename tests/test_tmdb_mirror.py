@@ -1,14 +1,17 @@
 """
-Unit tests for the TMDb image mirror (RUN B5.8 · 0b): bot/tmdb_mirror.py
-copies every image the app still loads from image.tmdb.org — backdrops at
-w1280, title logos at w500, cast and crew photos at w185 — to
-media-images/tmdb/{size}/{file} under TMDb's own file name, byte for byte, with
-a one-year cache; a ledger on the server (public.tmdb_image_mirror) remembers
-each file once, ok or missing.
+Unit tests for the TMDb image mirror (RUN B5.8 · 0b; what a run asks,
+B5.27): bot/tmdb_mirror.py copies every image the app still loads from
+image.tmdb.org — backdrops at w1280, title logos at w500, cast and crew photos
+at w185 — to media-images/tmdb/{size}/{file} under TMDb's own file name, byte
+for byte, with a one-year cache; a ledger on the server
+(public.tmdb_image_mirror) remembers each file once, ok or missing. Since B5.27
+a run asks the server ONCE, through tmdb_mirror_pending, for what the ledger
+does not hold.
 
-Fakes only: a Supabase client whose two RPCs (tmdb_mirror_titles,
-tmdb_mirror_missing) answer from in-memory titles and a ledger that the
-script's upserts fill, whose storage records every upload behind the REAL
+Fakes only: a Supabase client whose one RPC (tmdb_mirror_pending) answers from
+in-memory titles and a ledger that the script's upserts fill — one row per size
+with something new, {size, total, paths}, the rows in the reverse of the
+script's order — whose storage records every upload behind the REAL
 SupabaseClient.upload_image; TMDb's image CDN answered in memory with its
 content types; images built in memory with Pillow; a clock and a sleep handed
 in. No network, no database. Run from the repo root:
@@ -36,8 +39,8 @@ START = datetime(2026, 10, 27, 23, 11, tzinfo=timezone.utc)
 CDN = "https://image.tmdb.org/t/p/"
 PUBLIC = "https://project.supabase.invalid/storage/v1/object/public/"
 FAKE_ENV = {"SUPABASE_URL": "https://project.supabase.invalid", "SUPABASE_KEY": "fake-supabase-key"}
-SUMMARY_FIELDS = ("pages", "titles", "wanted", "already", "copied", "missing", "errors", "skipped_size",
-                  "w1280", "w500", "w185", "bytes_uploaded", "avg_kb", "files_per_s", "budget_hit", "sweep_done")
+SUMMARY_FIELDS = ("pending", "copied", "missing", "errors", "skipped_size", "w1280", "w500", "w185",
+                  "bytes_uploaded", "avg_kb", "files_per_s", "budget_hit", "left")
 
 
 def _api_error(code, message="x"):
@@ -124,12 +127,11 @@ class _Db:
     """The house SupabaseClient as the mirror uses it: .client.rpc(...),
     .client.table(...), and upload_image — the REAL one, over a fake storage."""
 
-    def __init__(self, titles=(), ledger=(), rpc_errors=None, upsert_error=None, fail_uploads=False,
-                 missing_shape="text"):
+    def __init__(self, titles=(), ledger=(), rpc_errors=None, upsert_error=None, fail_uploads=False):
         self.titles = sorted((dict(t) for t in titles), key=lambda t: t["id"])
         self.ledger = {(s, f): {"size": s, "file": f, "status": st, "bytes": None} for s, f, st in ledger}
         self.rpc_errors = {k: list(v) if isinstance(v, list) else [v] for k, v in (rpc_errors or {}).items()}
-        self.upsert_error, self.fail_uploads, self.missing_shape = upsert_error, fail_uploads, missing_shape
+        self.upsert_error, self.fail_uploads = upsert_error, fail_uploads
         self.rpc_calls, self.upserts, self.table_ops, self.uploads, self.threads = [], [], [], [], set()
         self.client = self
         self.storage = types.SimpleNamespace(from_=lambda name: _Bucket(self, name))
@@ -143,18 +145,33 @@ class _Db:
                 error = errors.pop(0)   # None: this call answers
                 if error is not None:
                     raise error
-            if name == "tmdb_mirror_titles":
-                after, limit = params.get("p_after"), min(params.get("p_limit", 200), 500)
-                return [dict(t) for t in self.titles if after is None or t["id"] > after][:limit]
-            if name == "tmdb_mirror_missing":
-                seen, out = set(), []
-                for f in params["p_files"][:1000]:
-                    if f not in seen and (params["p_size"], f) not in self.ledger:
-                        seen.add(f)
-                        out.append(f)
-                return [{"tmdb_mirror_missing": f} for f in out] if self.missing_shape == "rows" else out
-            raise AssertionError(f"unknown rpc {name}")
+            if name == "tmdb_mirror_pending":
+                return self._pending(params["p_limit"])
+            raise AssertionError(f"unknown rpc {name}")   # tmdb_mirror_titles and tmdb_mirror_missing included
         return _Call(call)
+
+    def _pending(self, limit):
+        """The server's answer (migration tmdb_mirror_pending): one row per size
+        with something new — how many paths the ledger does not hold, and the
+        first `limit` of them, as they are stored. A logo at another size than
+        w500 is always among the paths of w500. Its rows come w185 first, so the
+        script must put them in its own order."""
+        found = {"w1280": {}, "w500": {}, "w185": {}}
+
+        def add(size, path, always=False):
+            file = path.split("?", 1)[0].rsplit("/", 1)[-1]
+            if always or (size, file) not in self.ledger:
+                found[size].setdefault(path, None)
+
+        for t in self.titles:
+            if t.get("backdrop_path"):
+                add("w1280", t["backdrop_path"])
+            if t.get("title_logo_url"):
+                add("w500", t["title_logo_url"], always="/t/p/w500/" not in t["title_logo_url"])
+            for p in t.get("profile_paths") or ():
+                add("w185", p)
+        return [{"size": size, "total": len(paths), "paths": list(paths)[:limit]}
+                for size, paths in reversed(list(found.items())) if paths]
 
     def table(self, name):
         return _Table(self, name)
@@ -254,20 +271,21 @@ class FetchContentTypeTest(unittest.TestCase):
         self.assertEqual((got.outcome, got.content, got.content_type), (posters_hd.FETCH_OK, PHOTO, None))
 
 
-# ── (1) a page's wanted files ─────────────────────────────────────────────
+# ── (1) the files of the server's answer ──────────────────────────────────
 
 class WantedTest(unittest.TestCase):
 
     def test_the_three_sizes_deduplicated_within_the_page(self):
+        # The server sends distinct paths; two of them can name one file (title 2's logo URL has a query).
         titles = [_title(1, backdrop="/b1.jpg", logo=f"{CDN}w500/l1.png", photos=["/p1.jpg", "/p2.jpg", "/p1.jpg"]),
-                  _title(2, backdrop="/b1.jpg", photos=["/p1.jpg", "/p3.jpg"])]
+                  _title(2, backdrop="/b1.jpg", logo=f"{CDN}w500/l1.png?v=2", photos=["/p1.jpg", "/p3.jpg"])]
         db, cdn = _Db(titles), _cdn_for(titles)
         _, out = _run(db, cdn)
         self.assertEqual(sorted(u["path"] for u in db.uploads),
                          ["tmdb/w1280/b1.jpg", "tmdb/w185/p1.jpg", "tmdb/w185/p2.jpg", "tmdb/w185/p3.jpg",
                           "tmdb/w500/l1.png"])
         self.assertEqual(len(cdn.urls), 5)                       # each file asked once
-        self.assertEqual(_tokens(out).get("wanted"), "5")
+        self.assertEqual(_tokens(out).get("pending"), "6")       # positive control: the server sent both logo paths
 
     def test_a_logo_at_another_size_is_skipped_not_fetched(self):
         titles = [_title(1, logo=f"{CDN}original/l1.png"), _title(2, logo=f"{CDN}w300/l2.png"),
@@ -293,33 +311,13 @@ class WantedTest(unittest.TestCase):
 
 class MissingQuestionTest(unittest.TestCase):
 
-    def test_per_size_in_chunks_of_at_most_1000(self):
-        photos = [f"/p{i:05d}.jpg" for i in range(2500)]
-        titles = [_title(1, backdrop="/b1.jpg", photos=photos)]
-        db, cdn = _Db(titles), _Cdn(default=(404, b"", "text/html"))
-        _run(db, cdn)
-        calls = db.calls("tmdb_mirror_missing")
-        by_size = {}
-        for c in calls:
-            by_size.setdefault(c["p_size"], []).append(len(c["p_files"]))
-        self.assertEqual(sorted(by_size), ["w1280", "w185"])
-        self.assertEqual(by_size["w185"], [1000, 1000, 500])     # positive control: 2,500 → three calls
-        self.assertEqual(by_size["w1280"], [1])
-        self.assertTrue(all(n <= 1000 for c in calls for n in [len(c["p_files"])]))
-
     def test_files_the_ledger_holds_are_not_fetched_ok_or_missing(self):
         titles = [_title(1, backdrop="/b1.jpg", photos=["/p1.jpg", "/p2.jpg", "/p3.jpg"])]
         db = _Db(titles, ledger=[("w185", "p1.jpg", "ok"), ("w185", "p2.jpg", "missing")])
         cdn = _cdn_for(titles)
         _, out = _run(db, cdn)
         self.assertEqual(sorted(cdn.urls), [f"{CDN}w1280/b1.jpg", f"{CDN}w185/p3.jpg"])
-        self.assertEqual((_tokens(out).get("wanted"), _tokens(out).get("already")), ("4", "2"))
-
-    def test_the_rpcs_answer_as_rows_too(self):
-        titles = [_title(1, photos=["/p1.jpg"])]
-        db, cdn = _Db(titles, missing_shape="rows"), _cdn_for(titles)
-        _run(db, cdn)
-        self.assertEqual([u["path"] for u in db.uploads], ["tmdb/w185/p1.jpg"])
+        self.assertEqual(_tokens(out).get("pending"), "2")
 
 
 # ── (3) a copy: byte for byte, its content type, a year ───────────────────
@@ -435,7 +433,7 @@ class OutcomeTest(unittest.TestCase):
 
 class LedgerTest(unittest.TestCase):
 
-    def test_once_per_page_at_most_500_rows_a_call_on_size_and_file(self):
+    def test_every_500_rows_and_at_the_end_on_size_and_file_whatever_ended_the_run(self):
         photos = [f"/p{i:05d}.jpg" for i in range(1200)]
         titles = [_title(1, photos=photos)]
         db = _Db(titles)
@@ -444,13 +442,17 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual([len(rows) for _, rows, _ in db.upserts], [500, 500, 200])
         self.assertEqual({(name, conflict) for name, _, conflict in db.upserts}, {("tmdb_image_mirror", "size,file")})
         self.assertEqual(len(db.ledger), 1200)
-
-    def test_each_page_writes_its_rows_after_its_uploads(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 4)]
-        db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            _run(db, cdn)
-        self.assertEqual([[r["file"] for r in rows] for _, rows, _ in db.upserts], [["p1.jpg"], ["p2.jpg"], ["p3.jpg"]])
+        # The breaker ends the run: what landed before it is still written, at the end.
+        good = {f"{CDN}w185/{p.lstrip('/')}": (200, PHOTO, "image/jpeg") for p in photos[:520]}
+        db = _Db(titles)
+        stats, out = _run(db, _Cdn(good, default=(503, b"", "text/html")), workers=4)
+        self.assertEqual(stats.get("failed"), "files")
+        self.assertEqual([len(rows) for _, rows, _ in db.upserts], [500, 20])
+        self.assertEqual(len(db.ledger), 520)
+        # The breaker, not the budget, ended it: files are left, and budget_hit says no.
+        self.assertGreater(int(_tokens(out).get("left") or 0), 0)
+        self.assertEqual(_tokens(out).get("budget_hit"), "0")
+        self.assertNotIn("budget reached", out)
 
     def test_a_page_with_nothing_new_writes_nothing(self):
         titles = [_title(1, photos=["/p1.jpg"])]
@@ -471,7 +473,7 @@ class ReadOnlyTest(unittest.TestCase):
         self.assertEqual([op for op in db.table_ops if op[0] in ("media", "media_credits")], [])
         self.assertTrue(all(op == ("tmdb_image_mirror", "upsert") for op in db.table_ops), db.table_ops)
         # Positive control: the catalogue was read, through the RPC.
-        self.assertTrue(db.calls("tmdb_mirror_titles"))
+        self.assertTrue(db.calls("tmdb_mirror_pending"))
 
     def test_the_rpcs_and_the_ledger_stay_on_the_main_thread_uploads_get_a_client_per_worker(self):
         titles = [_title(1, photos=[f"/p{i}.jpg" for i in range(40)])]
@@ -492,45 +494,24 @@ class ReadOnlyTest(unittest.TestCase):
         self.assertEqual(len(db.uploads), 40)
 
 
-# ── (7) the budget and the sweep ──────────────────────────────────────────
+# ── (7) the budget and the cap ────────────────────────────────────────────
 
 class BudgetTest(unittest.TestCase):
 
-    def test_pages_go_keyset_by_the_last_id_and_the_last_page_ends_the_sweep(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 6)]
-        db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 2):
-            _, out = _run(db, cdn)
-        self.assertEqual([c.get("p_after") for c in db.calls("tmdb_mirror_titles")],
-                         [None, titles[1]["id"], titles[3]["id"]])
-        self.assertTrue(all(c["p_limit"] == 2 for c in db.calls("tmdb_mirror_titles")))
-        tokens = _tokens(out)
-        self.assertEqual((tokens.get("pages"), tokens.get("titles"), tokens.get("sweep_done"), tokens.get("budget_hit")),
-                         ("3", "5", "1", "0"))
-
-    def test_a_full_last_page_asks_once_more_and_then_the_sweep_is_done(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 5)]
-        db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 2):
-            _, out = _run(db, cdn)
-        self.assertEqual(len(db.calls("tmdb_mirror_titles")), 3)
-        self.assertEqual(_tokens(out).get("sweep_done"), "1")
-
     def test_the_time_budget_ends_the_run_with_its_summary(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 6)]
+        titles = [_title(i, photos=[f"/p{i:02d}.jpg"]) for i in range(1, 13)]
         db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            _, out = _run(db, cdn, budget_min=1, clock=_Clock(step=20.0))
+        _, out = _run(db, cdn, workers=1, budget_min=1, clock=_Clock(step=20.0))
         tokens = _tokens(out)
-        self.assertEqual((tokens.get("budget_hit"), tokens.get("sweep_done")), ("1", "0"))
-        self.assertLess(len(db.uploads), 5)
+        self.assertLess(len(db.uploads), 12)
+        self.assertEqual((tokens.get("budget_hit"), tokens.get("left")), ("1", str(12 - len(db.uploads))))
+        self.assertEqual(len(db.ledger), len(db.uploads))                 # what landed is in the ledger
         self.assertTrue(out.rstrip().splitlines()[-1].startswith("[TMDB_MIRROR] SUMMARY "))
-        # Positive control: a clock that does not move finishes the sweep.
+        # Positive control: a clock that does not move copies them all.
         db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            _, out = _run(db, cdn, budget_min=1, clock=_Clock(step=0.0))
-        self.assertEqual((_tokens(out).get("budget_hit"), _tokens(out).get("sweep_done"), len(db.uploads)),
-                         ("0", "1", 5))
+        _, out = _run(db, cdn, workers=1, budget_min=1, clock=_Clock(step=0.0))
+        self.assertEqual((_tokens(out).get("budget_hit"), _tokens(out).get("left"), len(db.uploads)),
+                         ("0", "0", 12))
 
     def test_max_files_ends_the_run_and_what_was_copied_is_in_the_ledger(self):
         titles = [_title(1, photos=[f"/p{i:02d}.jpg" for i in range(10)])]
@@ -538,7 +519,7 @@ class BudgetTest(unittest.TestCase):
         _, out = _run(db, cdn, max_files=3)
         self.assertEqual(len(cdn.urls), 3)
         self.assertEqual(len(db.ledger), 3)
-        self.assertEqual((_tokens(out).get("budget_hit"), _tokens(out).get("sweep_done")), ("1", "0"))
+        self.assertEqual((_tokens(out).get("budget_hit"), _tokens(out).get("left")), ("1", "7"))
         # The next run goes on where the ledger says.
         _run(db, cdn, max_files=3)
         self.assertEqual(len(db.ledger), 6)
@@ -549,8 +530,8 @@ class BudgetTest(unittest.TestCase):
 class FailFastTest(unittest.TestCase):
 
     def test_a_missing_rpc_or_table_names_the_migration_and_uploads_nothing(self):
-        cases = (("tmdb_mirror_titles", "PGRST202"), ("tmdb_mirror_titles", "42883"),
-                 ("tmdb_mirror_missing", "PGRST202"), ("tmdb_mirror_missing", "42P01"))
+        cases = (("tmdb_mirror_pending", "PGRST202"), ("tmdb_mirror_pending", "42883"),
+                 ("tmdb_mirror_pending", "42P01"), ("tmdb_mirror_pending", "PGRST205"))
         for rpc, code in cases:
             with self.subTest(rpc=rpc, code=code):
                 titles = [_title(1, photos=["/p1.jpg"])]
@@ -558,8 +539,8 @@ class FailFastTest(unittest.TestCase):
                 stats, out = _run(db, cdn)
                 self.assertIsInstance(stats, SystemExit)
                 self.assertEqual(stats.code, 1)
-                self.assertIn("[TMDB_MIRROR] ERROR: the server has no public.", out)
-                self.assertIn("apply migration tmdb_image_mirror before this code runs.", out)
+                self.assertIn("[TMDB_MIRROR] ERROR: the server has no public.tmdb_mirror_pending", out)
+                self.assertIn("apply migration tmdb_mirror_pending before this code runs.", out)
                 self.assertEqual((db.uploads, cdn.urls), ([], []))
         # Positive control: the same page with the migration applied copies.
         titles = [_title(1, photos=["/p1.jpg"])]
@@ -578,18 +559,18 @@ class FailFastTest(unittest.TestCase):
 
     def test_another_rpc_failure_is_a_red_run_with_its_summary(self):
         titles = [_title(1, photos=["/p1.jpg"])]
-        db, cdn = _Db(titles, rpc_errors={"tmdb_mirror_titles": RuntimeError("boom")}), _cdn_for(titles)
+        db, cdn = _Db(titles, rpc_errors={"tmdb_mirror_pending": RuntimeError("boom")}), _cdn_for(titles)
         stats, out = _run(db, cdn)
         # run() says it and returns; main() exits 1 after the SUMMARY (MainTest).
         self.assertIsInstance(stats, dict)
-        self.assertEqual(stats.get("failed"), "tmdb_mirror_titles")
-        self.assertIn("[TMDB_MIRROR] ERROR: tmdb_mirror_titles failed (RuntimeError); stopping with what landed", out)
+        self.assertEqual(stats.get("failed"), "tmdb_mirror_pending")
+        self.assertIn("[TMDB_MIRROR] ERROR: tmdb_mirror_pending failed (RuntimeError); stopping with what landed", out)
         self.assertNotIn("boom", out)
         self.assertTrue(_summary(out))
 
     def test_a_transient_rpc_failure_is_retried(self):
         titles = [_title(1, photos=["/p1.jpg"])]
-        db = _Db(titles, rpc_errors={"tmdb_mirror_titles": [_api_error("57014"), _api_error("503")]})
+        db = _Db(titles, rpc_errors={"tmdb_mirror_pending": [_api_error("57014"), _api_error("503")]})
         cdn, sleeps = _cdn_for(titles), []
         stats, out = _run(db, cdn, sleep=sleeps.append)
         self.assertIsInstance(stats, dict)
@@ -611,11 +592,10 @@ class SummaryTest(unittest.TestCase):
         line = _summary(out)
         self.assertEqual([t.split("=", 1)[0] for t in line.split()[2:]], list(SUMMARY_FIELDS))
         tokens = _tokens(out)
-        self.assertEqual({k: tokens[k] for k in ("pages", "titles", "wanted", "already", "copied", "missing", "errors",
-                                                 "skipped_size", "w1280", "w500", "w185", "budget_hit", "sweep_done")},
-                         {"pages": "1", "titles": "2", "wanted": "5", "already": "0", "copied": "3", "missing": "1",
-                          "errors": "1", "skipped_size": "1", "w1280": "1", "w500": "1", "w185": "1",
-                          "budget_hit": "0", "sweep_done": "1"})
+        self.assertEqual({k: tokens.get(k) for k in ("pending", "copied", "missing", "errors", "skipped_size",
+                                                     "w1280", "w500", "w185", "budget_hit", "left")},
+                         {"pending": "6", "copied": "3", "missing": "1", "errors": "1", "skipped_size": "1",
+                          "w1280": "1", "w500": "1", "w185": "1", "budget_hit": "0", "left": "0"})
 
     def test_avg_kb_and_files_per_s_come_from_what_was_uploaded(self):
         titles = [_title(1, backdrop="/b1.jpg", photos=["/p1.jpg", "/p2.jpg"])]
@@ -682,7 +662,7 @@ class ReviewTest(unittest.TestCase):
         self.assertLess(len(db.uploads), 40)
         self.assertGreater(len(db.uploads), 0)
         self.assertEqual(len(db.ledger), len(db.uploads))                 # what landed is in the ledger
-        self.assertEqual((tokens.get("budget_hit"), tokens.get("sweep_done")), ("1", "0"))
+        self.assertEqual((tokens.get("budget_hit"), tokens.get("left")), ("1", str(40 - len(db.uploads))))
 
     def test_a_missing_ledger_table_at_the_write_names_the_migration_either_way(self):
         for code in ("42P01", "PGRST205"):
@@ -708,22 +688,12 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(tokens.get("avg_kb"), f"{uploaded / 2 / 1024:.1f}")
         self.assertEqual(tokens.get("files_per_s"), f"{2 / elapsed:.1f}")
 
-    def test_a_run_an_rpc_stops_early_has_not_done_its_sweep(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 4)]
-        db = _Db(titles, rpc_errors={"tmdb_mirror_titles": [None, RuntimeError("boom")]})
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            stats, out = _run(db, _cdn_for(titles))
-        self.assertEqual(stats.get("failed"), "tmdb_mirror_titles")
-        self.assertEqual((_tokens(out).get("pages"), _tokens(out).get("sweep_done")), ("1", "0"))
-
     def test_a_name_the_ledger_cannot_hold_is_never_asked_or_fetched(self):
         long_name = "x" * 117 + ".jpg"                       # 121 characters
         titles = [_title(1, photos=["/a.jp", f"/{long_name}", "/abcde.jpg"])]
         db, cdn = _Db(titles), _cdn_for(titles)
         _, out = _run(db, cdn)
-        asked = [f for c in db.calls("tmdb_mirror_missing") for f in c["p_files"]]
-        self.assertEqual(asked, ["abcde.jpg"])              # positive control: a storable name is asked
-        self.assertEqual(cdn.urls, [f"{CDN}w185/abcde.jpg"])
+        self.assertEqual(cdn.urls, [f"{CDN}w185/abcde.jpg"])  # positive control: a storable name is fetched
         self.assertEqual(_tokens(out).get("errors"), "2")
         self.assertEqual(out.count("[TMDB_MIRROR] ERROR size=w185: a file name the ledger cannot hold"), 2)
 
@@ -733,13 +703,6 @@ class ReviewTest(unittest.TestCase):
         _, out = _run(db, cdn)
         self.assertEqual(_tokens(out).get("skipped_size"), "1")
         self.assertEqual(cdn.urls, [f"{CDN}w500/l2.png"])
-
-    def test_the_client_deduplicates_before_it_asks(self):
-        titles = [_title(1, photos=["/p1.jpg", "/p1.jpg", "/p2.jpg"]), _title(2, photos=["/p2.jpg", "/p1.jpg"])]
-        db, cdn = _Db(titles), _cdn_for(titles)
-        _run(db, cdn)
-        sent = [c["p_files"] for c in db.calls("tmdb_mirror_missing")]
-        self.assertEqual(sent, [["p1.jpg", "p2.jpg"]])
 
     def test_failed_uploads_in_a_row_stop_the_run_red(self):
         titles = [_title(1, photos=[f"/p{i:02d}.jpg" for i in range(90)])]
@@ -760,23 +723,60 @@ class ReviewTest(unittest.TestCase):
         self.assertIsNone(stats.get("failed"))
         self.assertEqual(_tokens(out).get("errors"), "81")
 
-    def test_the_file_cap_reached_at_a_page_boundary_asks_no_further_page(self):
-        titles = [_title(i, photos=[f"/p{i}.jpg"]) for i in range(1, 4)]
-        db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            _, out = _run(db, cdn, max_files=1)
-        self.assertEqual(len(db.calls("tmdb_mirror_titles")), 1)      # the cap holds before the next page
-        self.assertEqual(len(db.calls("tmdb_mirror_missing")), 1)
-        self.assertEqual((len(db.uploads), _tokens(out).get("budget_hit")), (1, "1"))
-        # Positive control: a cap of 2 reaches the second page.
-        db, cdn = _Db(titles), _cdn_for(titles)
-        with mock.patch.object(mod, "PAGE_TITLES", 1):
-            _run(db, cdn, max_files=2)
-        self.assertEqual(len(db.calls("tmdb_mirror_titles")), 2)
-
-    def test_the_page_and_the_chunks_are_the_briefs(self):
-        self.assertEqual((mod.PAGE_TITLES, mod.MISSING_CHUNK, mod.LEDGER_CHUNK), (200, 1000, 500))
+    def test_the_ledger_chunk_is_the_briefs_and_the_page_is_gone(self):
+        self.assertEqual(getattr(mod, "LEDGER_CHUNK", None), 500)       # positive control: what stays is read
+        for gone in ("PAGE_TITLES", "MISSING_CHUNK", "wanted_files", "ask_missing", "_texts"):
+            with self.subTest(gone=gone):
+                self.assertFalse(hasattr(mod, gone))
         self.assertEqual(mod.CONTENT_TYPES, {"image/jpeg", "image/png", "image/svg+xml", "image/webp"})
+
+
+# ── B5.27: a run asks the server once for what is new ─────────────────────
+
+class PendingTest(unittest.TestCase):
+
+    def test_one_call_with_p_limit_max_files_and_nothing_new_costs_no_fetch(self):
+        titles = [_title(i, backdrop=f"/b{i}.jpg", logo=f"{CDN}w500/l{i}.png", photos=[f"/p{i}.jpg"])
+                  for i in range(1, 1202)]
+        held = [(size, f"{kind}{i}.{ext}", "ok") for i in range(1, 1202)
+                for size, kind, ext in (("w1280", "b", "jpg"), ("w500", "l", "png"), ("w185", "p", "jpg"))
+                if (size, i) != ("w185", 1201)]
+        db, cdn = _Db(titles, ledger=held), _cdn_for(titles)
+        _, out = _run(db, cdn, max_files=7000)
+        self.assertEqual(db.rpc_calls, [("tmdb_mirror_pending", {"p_limit": 7000})])
+        self.assertEqual(cdn.urls, [f"{CDN}w185/p1201.jpg"])
+        self.assertEqual([u["path"] for u in db.uploads], ["tmdb/w185/p1201.jpg"])
+        self.assertEqual([[r["file"] for r in rows] for _, rows, _ in db.upserts], [["p1201.jpg"]])
+        tokens = _tokens(out)
+        self.assertEqual({k: tokens.get(k) for k in ("pending", "copied", "left", "budget_hit")},
+                         {"pending": "1", "copied": "1", "left": "0", "budget_hit": "0"})
+        # Nothing new: one more call, no fetch, no ledger write.
+        _, out = _run(db, cdn, max_files=7000)
+        self.assertEqual(db.rpc_calls, [("tmdb_mirror_pending", {"p_limit": 7000})] * 2)
+        self.assertEqual((len(cdn.urls), len(db.uploads), len(db.upserts)), (1, 1, 1))
+        self.assertEqual((_tokens(out).get("pending"), _tokens(out).get("copied"), _tokens(out).get("left")),
+                         ("0", "0", "0"))
+
+    def test_more_than_p_limit_says_pending_left_and_budget_hit_and_later_runs_finish_it(self):
+        titles = [_title(i, backdrop=f"/b{i}.jpg", photos=[f"/p{i}.jpg"]) for i in range(1, 5)]
+        db, cdn = _Db(titles), _cdn_for(titles)
+        runs = []
+        for _ in range(4):
+            before = len(db.uploads)
+            _, out = _run(db, cdn, max_files=3)
+            tokens = _tokens(out)
+            runs.append(({u["path"] for u in db.uploads[before:]},
+                         {k: tokens.get(k) for k in ("pending", "copied", "left", "budget_hit")}))
+        # The server sends at most 3 paths a size: 8 pending, 6 sent, 3 attempted, w1280 first.
+        self.assertEqual(runs[0], ({"tmdb/w1280/b1.jpg", "tmdb/w1280/b2.jpg", "tmdb/w1280/b3.jpg"},
+                                   {"pending": "8", "copied": "3", "left": "5", "budget_hit": "1"}))
+        self.assertEqual(runs[1], ({"tmdb/w1280/b4.jpg", "tmdb/w185/p1.jpg", "tmdb/w185/p2.jpg"},
+                                   {"pending": "5", "copied": "3", "left": "2", "budget_hit": "1"}))
+        self.assertEqual(runs[2], ({"tmdb/w185/p3.jpg", "tmdb/w185/p4.jpg"},
+                                   {"pending": "2", "copied": "2", "left": "0", "budget_hit": "0"}))
+        self.assertEqual(runs[3], (set(), {"pending": "0", "copied": "0", "left": "0", "budget_hit": "0"}))
+        self.assertEqual((len(cdn.urls), len(set(cdn.urls)), len(db.ledger)), (8, 8, 8))   # each file once
+        self.assertEqual([c["p_limit"] for c in db.calls("tmdb_mirror_pending")], [3, 3, 3, 3])
 
 
 # ── main: the environment ─────────────────────────────────────────────────
