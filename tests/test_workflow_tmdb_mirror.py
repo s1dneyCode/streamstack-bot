@@ -33,7 +33,8 @@ RUN_LINE = "python -m bot.tmdb_mirror"
 IMAGE_WRITERS = frozenset({"main", "enrich_new_titles", "backfill_backdrops", "backfill_title_logos",
                            "backfill_credits", "backfill_cast_photos", "backfill_cast_characters",
                            "backfill_dark_logos",    # B4: it writes title_logo_url (Backfills)
-                           "fix_mixed_titles"})      # B5.20: it writes profile_path (Backfills)
+                           "fix_mixed_titles",       # B5.20: it writes profile_path (Backfills)
+                           "title_media"})           # B5.25: title_logo_url and backdrop_path (Backfills)
 # The house's daily crons the fallback must follow: every scheduled workflow but the two
 # image jobs (Posters HD hourly, and this one).
 NOT_THE_NIGHTLY_CHAIN = {"posters_hd.yml", "tmdb_mirror.yml"}

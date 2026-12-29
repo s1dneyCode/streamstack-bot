@@ -40,7 +40,11 @@ Steps per title (in order):
                        release_dates or content_ratings (B5.11) and, last,
                        translations (B5.12)
   1. Images         — upload poster + carousel (skipped if poster_url already set)
-  2. Trailers       — fetch YouTube trailers from TMDB (skipped if media_trailers rows exist)
+  2. Trailers       — fetch YouTube trailers from TMDB (skipped if media_trailers rows exist);
+                       since B5.25 get_videos' language rule with Step 0's
+                       original_language: the English ones, and when there are
+                       none the ones in the title's own language; a title not in
+                       English asks include_video_language "en,{language}"
   3. Credits        — fetch cast, directors, writers, producers (skipped if media_credits rows exist)
   4. Seasons        — fetch seasons + episodes (TV only, skipped if media_seasons rows exist)
   5. Title logos    — fetch title logo URL + its luminance, one update (skipped if already set)
@@ -71,7 +75,19 @@ Steps per title (in order):
                        is_in_theatres since B3.1 — daily_verify.py owns it (this line used
                        to say "update is_in_theatres / is_streamable_now")
 
-After the titles comes the SUMMARY. Its remaining_null is read by
+After the titles, since B5.25, comes the title media walk
+(bot/title_media.py, fill_titles, the same walk Backfills → title-media runs
+by hand over the whole catalogue): the catalogue's RECENT titles (released in
+the last 90 days, or still to come), the most popular first, each asked again
+every run with one request, so the logo, the photos, the trailer and the wide
+image TMDB gets around a release reach them; a budget of 20 minutes. Its
+failures never end the run, never touch enriched_at and never reach the
+SUMMARY's errors=; TMDB's 401 still ends it. Its counts are the line
+`[ENRICH] TITLE_MEDIA titles= asked= trailers= original_language= logos=
+photos= wide= only_unofficial= missing= errors= left=`, on its own after the
+COUNTRIES line.
+
+Then comes the SUMMARY. Its remaining_null is read by
 count_remaining(): every row with enriched_at IS NULL AND tmdb_missing_at IS
 NULL, those the queue does not serve since the floor included (36,763 in
 that rehearsal), so an empty queue does not bring it to zero. It is the run's last
@@ -93,7 +109,7 @@ Run via:
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import httpx  # supabase's own transport (installed with it): its errors are the dropped-connection class
 import requests
@@ -106,6 +122,8 @@ from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
 from .main import refresh_materialized_caches
+from .title_media import NIGHTLY_BUDGET_MIN, empty_stats, fill_titles, title_media_line
+from .utils import redact_query
 
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 BUCKET      = "media-images"
@@ -412,6 +430,14 @@ def main() -> None:
         # two is missing do we hit TMDB, and then only once — videos and
         # credits (or aggregate_credits for TV) appended to the same
         # /movie|tv/{id} call instead of two separate requests.
+        #
+        # Since B5.25 the trailers follow get_videos' language rule with
+        # Step 0's original_language (English first; the title's own language
+        # when there is no English one), and a title not in English asks TMDB
+        # for both languages (include_video_language), since the call's
+        # default language answers only English videos. Step 0 failed: no
+        # language, the rule of before.
+        original_language = base_detail.get("original_language") if base_ok else None
         try:
             has_trailers = bool(
                 db.client.table("media_trailers")
@@ -430,13 +456,14 @@ def main() -> None:
 
             detail: dict = {}
             if append_fields:
-                detail = tmdb._get(
-                    f"/{media_type}/{tmdb_id}",
-                    params={"append_to_response": ",".join(append_fields)},
-                )
+                params = {"append_to_response": ",".join(append_fields)}
+                if "videos" in append_fields and original_language and original_language != "en":
+                    params["include_video_language"] = f"en,{original_language}"
+                detail = tmdb._get(f"/{media_type}/{tmdb_id}", params=params)
 
             if not has_trailers:
-                videos = tmdb.get_videos(tmdb_id=tmdb_id, media_type=media_type, data=detail.get("videos", {}))
+                videos = tmdb.get_videos(tmdb_id=tmdb_id, media_type=media_type, data=detail.get("videos", {}),
+                                         original_language=original_language)
                 n = db.upsert_trailers(media_id=media_id, trailers=videos)
                 stats["trailers"] += n
                 print(f"[ENRICH]   trailers: {n}")
@@ -680,6 +707,24 @@ def main() -> None:
         print(f"[ENRICH] Genres           : {stats['genres']}")
         print(f"[ENRICH] States updated   : {stats['states']}")
 
+    # ── Title media (B5.25) ─────────────────────────────────────────────
+    # The recent titles (released in the last 90 days, or still to come) are
+    # asked again every run, so the logo, the photos and the trailer TMDB
+    # gets around a release reach them: bot/title_media.py, the same walk
+    # Backfills → title-media runs by hand over the whole catalogue. Its
+    # failures never end the run, never touch enriched_at and never reach the
+    # SUMMARY's errors=; TMDB's 401 still ends it (SystemExit passes).
+    try:
+        media_stats = fill_titles(
+            db, tmdb, date.today(), recent_only=True, budget_min=NIGHTLY_BUDGET_MIN, clock=time.monotonic,
+            make_db=lambda: SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"]),
+            prefix="[ENRICH]",
+        )
+    except Exception as exc:
+        print(f"[ENRICH] Title media: the walk failed — {redact_query(str(exc)) or type(exc).__name__}")
+        media_stats = empty_stats()
+        media_stats["errors"] = 1
+
     # ── Summary ──────────────────────────────────────────────────────────
     remaining_null = count_remaining(db)
     print(
@@ -693,6 +738,8 @@ def main() -> None:
     # B5.15: the countries' counts, on a line of their own, so that the SUMMARY
     # keeps the keys its tests pin.
     print(f"[ENRICH] COUNTRIES country_rows={stats['country_rows']} country_errors={stats['country_errors']}")
+    # B5.25: the title media walk's counts, on a line of their own after COUNTRIES.
+    print(title_media_line("[ENRICH]", media_stats))
 
     # B5.13: the work is done, so rebuild the app's views from it: the SAME
     # refresh the nightly bot runs (bot/main.py), whose failure never fails a

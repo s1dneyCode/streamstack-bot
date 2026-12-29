@@ -153,13 +153,26 @@ def migrate_poster(db: SupabaseClient, tmdb_id: int, title: str, poster_path: st
     return url
 
 
-def migrate_carousel(db: SupabaseClient, tmdb: TmdbClient, tmdb_id: int, title: str, media_type: str) -> list[str]:
-    """Fetch up to 8 backdrops from TMDB and upload to Supabase Storage. Returns list of public URLs."""
-    try:
-        data = tmdb._get(f"/{media_type}/{tmdb_id}/images")
-    except Exception as exc:
-        print(f"[MIGRATE] Warning: failed to fetch images for '{title}': {exc}")
-        return []
+def migrate_carousel(db: SupabaseClient, tmdb: TmdbClient, tmdb_id: int, title: str, media_type: str,
+                     data: dict | None = None, first_number: int = 0, held: int = 0) -> list[str]:
+    """Fetch up to 8 backdrops from TMDB and upload to Supabase Storage. Returns list of public URLs.
+
+    Pass a pre-fetched /movie|tv/{id}/images payload via *data* to avoid a
+    second request when the caller already has one (B5.25: bot/title_media.py
+    appends images to its detail call). Each photo lands at
+    carousels/{tmdb_id}/{first_number + its place among the 8}.jpg: a larger
+    set goes under NEW numbers (first_number above the ones the row holds), so
+    a file a group's banner may keep is never written over. The row's
+    carousel_images is written only when more photos landed than *held*, the
+    number the row holds, so a set never shrinks; with the defaults (0, 0)
+    that is any photo landed, as before.
+    """
+    if data is None:
+        try:
+            data = tmdb._get(f"/{media_type}/{tmdb_id}/images")
+        except Exception as exc:
+            print(f"[MIGRATE] Warning: failed to fetch images for '{title}': {exc}")
+            return []
 
     backdrops = data.get("backdrops", [])[:8]
     urls: list[str] = []
@@ -173,12 +186,12 @@ def migrate_carousel(db: SupabaseClient, tmdb: TmdbClient, tmdb_id: int, title: 
         if not image_bytes:
             continue
 
-        url = db.upload_image(BUCKET, (key := f"carousels/{tmdb_id}/{index}.jpg"), image_bytes,
+        url = db.upload_image(BUCKET, (key := f"carousels/{tmdb_id}/{first_number + index}.jpg"), image_bytes,
                               cache_seconds=cache_seconds_for(key))
         if url:
             urls.append(url)
 
-    if urls:
+    if len(urls) > held:
         db.client.table("media").update({"carousel_images": urls}).eq("tmdb_id", tmdb_id).execute()
 
     return urls

@@ -1943,13 +1943,22 @@ class TmdbClient:
             return None, None
         return choose_logo(candidates, measure)
 
-    def get_videos(self, tmdb_id: int, media_type: str, data: dict | None = None) -> list[dict]:
+    def get_videos(self, tmdb_id: int, media_type: str, data: dict | None = None,
+                   original_language: str | None = None) -> list[dict]:
         """
         Return official YouTube trailers and teasers for a title from TMDB.
 
         Pass a pre-fetched /movie|tv/{id}/videos payload via *data* to avoid
         a second request when the caller already has one (e.g. via
         append_to_response=videos on the detail call).
+
+        With *original_language* (B5.25), the title's own language: the
+        English ones among those; when there are none, the ones in the title's
+        own language (none for an English title). The caller asks TMDB for
+        both languages (include_video_language "en,{language}"), since a call
+        without it answers only the default language's videos. Without it,
+        every official YouTube trailer and teaser in the payload, in TMDB's
+        order, as before.
         """
         if data is None:
             try:
@@ -1958,12 +1967,18 @@ class TmdbClient:
                 print(f"[TMDB] Could not fetch videos for {media_type}/{tmdb_id}: {exc}")
                 return []
 
-        return [
+        official = [
             v for v in data.get("results", [])
             if v.get("official")
             and v.get("site") == "YouTube"
             and v.get("type") in ("Trailer", "Teaser")
         ]
+        if original_language is None:
+            return official
+        english = [v for v in official if v.get("iso_639_1") == "en"]
+        if english or original_language == "en":
+            return english
+        return [v for v in official if v.get("iso_639_1") == original_language]
 
     def lookup_imdb_id(self, tmdb_id: int, media_type: str) -> ImdbLookup:
         """

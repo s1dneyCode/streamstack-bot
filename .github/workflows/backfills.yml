@@ -37,6 +37,7 @@ on:
           - credits-order
           - cast-photos
           - cast-characters
+          - title-media
           - more-countries
           - episodes
           - renamed-providers
@@ -576,6 +577,24 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python -m bot.backfill_cast_characters
+
+  fill-title-media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    if: github.event.inputs.job == 'title-media'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Fill the titles' logos, trailers and photos
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python -m bot.title_media
 
   backfill-more-countries:
     runs-on: ubuntu-latest
