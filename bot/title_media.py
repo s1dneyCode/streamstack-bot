@@ -1,7 +1,7 @@
 """
 The titles' logos, trailers and photos (RUN B5.25 · 1): every title is asked
 again around its release, so its logo, photos and trailer arrive; and its
-trailers come in its own language when TMDB has none in English.
+trailers come in its own language when TMDB has no trailer in English.
 
 WHY. The enrichment asks TMDB once per title, the day the queue serves it,
 and never again. A title enters the catalogue weeks or months before it
@@ -38,9 +38,15 @@ counted in missing.
   - The logo, only when the title has none: TmdbClient.choose_title_logo over
     the answer's images; its URL and its luminance in one update.
   - The trailers, for a recent title or one with none: get_videos with the
-    title's language (official YouTube Trailers and Teasers; the English ones;
-    when there are none, the ones in the title's own language), only the keys
-    we do not hold, through upsert_trailers. Nothing is deleted.
+    title's language (official YouTube videos, the first of these that holds
+    something: the English Trailers, the Trailers in the title's own
+    language, the English Teasers, the Teasers in its own language; the
+    newest three teasers at most), only the keys we do not hold, through
+    upsert_trailers. A Teaser lands only in a title that holds no video at
+    all (B5.30): TMDB lists a big release's TV spots as official Teasers, and
+    a title asked every day would gain them every day (on 29/12 one walk
+    added 1,288 to 420 titles that had a trailer). A new Trailer lands
+    always. Nothing is deleted.
   - The photos, when the title has none: migrate_carousel with the answer's
     images (no second request).
   - The photos of a recent title with fewer than PHOTOS_MAX, when TMDB offers
@@ -259,6 +265,8 @@ def fill_title(db: SupabaseClient, tmdb: TmdbClient, row: dict, keys: set, recen
             new, seen = [], set(keys)
             for video in chosen:
                 key = video.get("key")
+                if keys and video.get("type") == "Teaser":
+                    continue                    # a teaser lands only in a title that holds no video at all
                 if key and key not in seen:
                     seen.add(key)
                     new.append(video)

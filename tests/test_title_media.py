@@ -8,10 +8,11 @@ the title's own language.
      include_video_language "en,es", no language parameter; its logo with its
      luminance in one update, its Spanish trailer, four photos and its wide
      image land; a second run asks again and writes nothing;
-  T2 English wins over the title's own language; an unofficial trailer never
-     lands, and a title left without one is counted in only_unofficial; an
-     English title asks include_video_language "en"; get_videos without a
-     language keeps today's rule;
+  T2 a trailer in the title's own language wins over an English teaser
+     (B5.30); an unofficial trailer never lands, and a title left without one
+     is counted in only_unofficial; an English title asks
+     include_video_language "en"; get_videos without a language keeps today's
+     rule;
   T3 one photo stored, four offered: the four go to numbers 1 to 4 and number
      0 is not touched; three stored and one landed: the row stays; a title
      with none whose photos were offered and none landed is that title's
@@ -36,7 +37,15 @@ the title's own language.
      trailer of the title's own language when there is no English one;
   T7 backfills.yml carries `title-media` once, just above more-countries, and
      its job runs python -m bot.title_media with the three secrets on that
-     step only; the module's numbers.
+     step only; the module's numbers;
+  T8 a title that has a trailer gets no more teasers (B5.30): four recent
+     titles whose answer carries four spots of different dates, not in order:
+     two trailers offered and nothing held, the two trailers and no teaser;
+     spots only and nothing held, the newest three; spots only and a video
+     held, nothing; a trailer offered and a teaser held, the trailer lands;
+     a teaser with no date goes last; for a title not in English, English
+     first within each kind (an English trailer over one in its own
+     language, an English teaser over one in its own language).
 
 Fakes only: tests/test_episodes.py's database (tables as lists, every
 operation recorded, a select answering only the columns it asks for, in no
@@ -302,18 +311,18 @@ class TrailerLanguageTest(unittest.TestCase):
                                                         "include_video_language": "en,ja"},
                                             "/movie/701": {"append_to_response": "videos,images",
                                                            "include_video_language": "en"}})
-        self.assertEqual([r["youtube_key"] for r in store.rows("media_trailers", media_id="m-anime")], ["enTeaser"])
+        self.assertEqual([r["youtube_key"] for r in store.rows("media_trailers", media_id="m-anime")], ["jaTrailer"])
         self.assertEqual(store.rows("media_trailers", media_id="m-plain"), [])
-        self.assertEqual(_pick(stats), _counts(titles=2, asked=2, trailers=1, only_unofficial=1))
+        self.assertEqual(_pick(stats), _counts(titles=2, asked=2, trailers=1, original_language=1, only_unofficial=1))
 
-        # get_videos itself: English first, the title's own language only when there is no English one,
-        # and without a language the rule of today (every official YouTube Trailer or Teaser, TMDB's order).
+        # get_videos itself: a trailer in the title's own language wins over an English teaser (B5.30), and
+        # without a language the rule of today (every official YouTube Trailer or Teaser, TMDB's order).
         client = TmdbClient(api_key="fake-tmdb-key")
         both = {"results": [_video("jaTrailer", "ja"), _video("enTeaser", "en", kind="Teaser"),
                             _video("deTrailer", "de"), _video("enFan", "en", official=False)]}
         own = {"results": [_video("jaTrailer", "ja"), _video("jaFan", "ja", official=False), _video("deTrailer", "de")]}
         keys = lambda videos: [v["key"] for v in videos]
-        self.assertEqual(keys(client.get_videos(1, "tv", data=both, original_language="ja")), ["enTeaser"])
+        self.assertEqual(keys(client.get_videos(1, "tv", data=both, original_language="ja")), ["jaTrailer"])
         self.assertEqual(keys(client.get_videos(1, "tv", data=own, original_language="ja")), ["jaTrailer"])
         self.assertEqual(keys(client.get_videos(1, "tv", data=own, original_language="en")), [])
         self.assertEqual(keys(client.get_videos(1, "tv", data=both)), ["jaTrailer", "enTeaser", "deTrailer"])
@@ -634,6 +643,58 @@ class JobTest(unittest.TestCase):
         # The numbers: 20 minutes a night, 170 by hand (inside the job's 180), 25 in a row, 90 days, 8 workers.
         self.assertEqual((mod.NIGHTLY_BUDGET_MIN, mod.BY_HAND_BUDGET_MIN, mod.MAX_FAILURES_IN_A_ROW, mod.RECENT_DAYS,
                           mod.WORKERS), (20, 170, 25, 90, 8))
+
+
+
+# ── T8 ────────────────────────────────────────────────────────────────────────
+
+class TeasersTest(unittest.TestCase):
+
+    def test_t8_a_title_with_a_trailer_gets_no_more_teasers(self):
+        def spot(key, published):
+            return dict(_video(key, "en", kind="Teaser"), published_at=published)
+
+        spots = [spot("spotApr10", "2031-04-10T16:00:00.000Z"), spot("spotApr28", "2031-04-28T16:00:00.000Z"),
+                 spot("spotMar02", "2031-03-02T16:00:00.000Z"), spot("spotApr20", "2031-04-20T16:00:00.000Z")]
+        rows = [_media(f"m-{tmdb_id}", tmdb_id, name, release=day(-5), popularity=100.0 - tmdb_id % 10,
+                       logo=HAVE_LOGO, photos=_photos(tmdb_id, [0]))
+                for tmdb_id, name in ((801, "Two Trailers"), (802, "Spots Only"), (803, "Spots And A Video"),
+                                      (804, "A Trailer And A Teaser"))]
+        held_teaser = dict(_trailer("m-804", "heldTeaser"), type="Teaser")
+        store = _store(rows, trailers=[_trailer("m-803", "heldVideo"), held_teaser])
+        tmdb = _Tmdb({801: _answer(videos=spots[:2] + [_video("trailerOne", "en")] + spots[2:]
+                                   + [_video("trailerTwo", "en")]),
+                      802: _answer(videos=spots),
+                      803: _answer(videos=spots),
+                      804: _answer(videos=spots + [_video("newTrailer", "en")])})
+
+        stats, out = _fill(store, tmdb)
+
+        held = lambda media_id: [r["youtube_key"] for r in store.rows("media_trailers", media_id=media_id)]
+        self.assertEqual(held("m-801"), ["trailerOne", "trailerTwo"], out)
+        self.assertEqual(held("m-802"), ["spotApr28", "spotApr20", "spotApr10"])
+        self.assertEqual(held("m-803"), ["heldVideo"])
+        self.assertEqual(held("m-804"), ["heldTeaser", "newTrailer"])
+        upserted = [r["media_id"] for e in store.log if e[:2] == ("upsert", "media_trailers") for r in e[2]]
+        self.assertNotIn("m-803", upserted)
+        self.assertEqual(sorted(set(upserted)), ["m-801", "m-802", "m-804"])     # positive control
+        self.assertEqual(_pick(stats), _counts(titles=4, asked=4, trailers=3))
+
+        # get_videos itself: a teaser with no date goes last, behind the newest dated ones.
+        client = TmdbClient(api_key="fake-tmdb-key")
+        undated = dict(_video("spotUndated", "en", kind="Teaser"), published_at=None)
+        chosen = client.get_videos(1, "movie", data={"results": [undated] + spots}, original_language="en")
+        self.assertEqual([v["key"] for v in chosen], ["spotApr28", "spotApr20", "spotApr10"])
+        chosen = client.get_videos(1, "movie", data={"results": [undated, spots[2], spots[0]]}, original_language="en")
+        self.assertEqual([v["key"] for v in chosen], ["spotApr10", "spotMar02", "spotUndated"])
+
+        # For a title not in English, English first within each kind.
+        trailers = {"results": [_video("jaTrailer", "ja"), _video("enTrailer", "en")]}
+        teasers = {"results": [_video("jaTeaser", "ja", kind="Teaser"), spots[0]]}
+        self.assertEqual([v["key"] for v in client.get_videos(1, "tv", data=trailers, original_language="ja")],
+                         ["enTrailer"])
+        self.assertEqual([v["key"] for v in client.get_videos(1, "tv", data=teasers, original_language="ja")],
+                         ["spotApr10"])
 
 
 if __name__ == "__main__":

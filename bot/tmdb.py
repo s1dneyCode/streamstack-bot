@@ -99,6 +99,24 @@ _PRODUCER_JOBS = {"Producer", "Executive Producer"}
 IMDB_FOUND, IMDB_NONE, IMDB_MISSING, IMDB_ERROR = "found", "none", "missing", "error"
 _IMDB_ID = re.compile(r"tt\d+")
 
+# get_videos with a language (B5.30): when no trailer is there, at most this
+# many teasers, the newest first. TMDB lists a big release's TV spots as
+# official Teasers, dozens of them.
+TEASERS_MAX = 3
+
+
+def _published(video: dict) -> datetime | None:
+    """A video's published_at as an aware datetime; None when it has none
+    or it does not parse."""
+    value = video.get("published_at")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
 
 class ImdbLookup(NamedTuple):
     """lookup_imdb_id's answer: the outcome, the id when FOUND, and for an
@@ -1966,13 +1984,19 @@ class TmdbClient:
         a second request when the caller already has one (e.g. via
         append_to_response=videos on the detail call).
 
-        With *original_language* (B5.25), the title's own language: the
-        English ones among those; when there are none, the ones in the title's
-        own language (none for an English title). The caller asks TMDB for
-        both languages (include_video_language "en,{language}"), since a call
-        without it answers only the default language's videos. Without it,
-        every official YouTube trailer and teaser in the payload, in TMDB's
-        order, as before.
+        With *original_language* (B5.25), the title's own language: among
+        those, the first of these four that holds something, and only that
+        one (B5.30): the English Trailers; the Trailers in the title's own
+        language; the English Teasers; the Teasers in its own language. The
+        Trailers all, in TMDB's order; the Teasers the newest TEASERS_MAX by
+        published_at, one without a date last (TMDB lists a big release's TV
+        spots as official Teasers). So a trailer in the title's own language
+        wins over an English teaser. The caller asks TMDB for both languages
+        (include_video_language "en,{language}"), since a call without it
+        answers only the default language's videos. Without it, every
+        official YouTube trailer and teaser in the payload, in TMDB's order,
+        as before: backfill_trailers and fix_mixed_titles call it so, and
+        fix_mixed_titles deletes the rows it does not answer.
         """
         if data is None:
             try:
@@ -1989,10 +2013,16 @@ class TmdbClient:
         ]
         if original_language is None:
             return official
-        english = [v for v in official if v.get("iso_639_1") == "en"]
-        if english or original_language == "en":
-            return english
-        return [v for v in official if v.get("iso_639_1") == original_language]
+        for kind, language in (("Trailer", "en"), ("Trailer", original_language),
+                               ("Teaser", "en"), ("Teaser", original_language)):
+            chosen = [v for v in official if v.get("type") == kind and v.get("iso_639_1") == language]
+            if not chosen:
+                continue
+            if kind == "Trailer":
+                return chosen
+            dated = sorted((v for v in chosen if _published(v)), key=_published, reverse=True)
+            return (dated + [v for v in chosen if not _published(v)])[:TEASERS_MAX]
+        return []
 
     def lookup_imdb_id(self, tmdb_id: int, media_type: str) -> ImdbLookup:
         """

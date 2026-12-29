@@ -42,9 +42,12 @@ Steps per title (in order):
   1. Images         — upload poster + carousel (skipped if poster_url already set)
   2. Trailers       — fetch YouTube trailers from TMDB (skipped if media_trailers rows exist);
                        since B5.25 get_videos' language rule with Step 0's
-                       original_language: the English ones, and when there are
-                       none the ones in the title's own language; a title not in
-                       English asks include_video_language "en,{language}"
+                       original_language, since B5.30 the first that holds
+                       something of: the English Trailers, the Trailers in the
+                       title's own language, the English Teasers, the Teasers
+                       in its own language (the newest three teasers at most);
+                       a title not in English asks include_video_language
+                       "en,{language}"
   3. Credits        — fetch cast, directors, writers, producers (skipped if media_credits rows exist)
   4. Seasons        — fetch seasons + episodes (TV only, skipped if media_seasons rows exist)
   5. Title logos    — fetch title logo URL + its luminance, one update (skipped if already set)
@@ -432,8 +435,9 @@ def main() -> None:
         # /movie|tv/{id} call instead of two separate requests.
         #
         # Since B5.25 the trailers follow get_videos' language rule with
-        # Step 0's original_language (English first; the title's own language
-        # when there is no English one), and a title not in English asks TMDB
+        # Step 0's original_language (since B5.30: English Trailers, then the
+        # title's own language's, then the English Teasers, then its own
+        # language's, the newest three teasers at most), and a title not in English asks TMDB
         # for both languages (include_video_language), since the call's
         # default language answers only English videos. Step 0 failed: no
         # language, the rule of before.
