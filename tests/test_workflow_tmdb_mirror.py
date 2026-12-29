@@ -245,7 +245,8 @@ class TmdbMirrorWorkflowTest(unittest.TestCase):
                           tmdb_mirror.DEFAULT_TMDB_MIRROR_WORKERS), (25, 20000, 6))
 
     def test_one_run_at_a_time(self):
-        block = r"(?m)^concurrency:\n  group: \$\{\{ github\.workflow \}\}\n  cancel-in-progress: false$"
+        # B5.28: the others wait their turn (queue: max, up to 100) instead of the next one cancelling the waiting one.
+        block = r"(?m)^concurrency:\n  group: \$\{\{ github\.workflow \}\}\n  cancel-in-progress: false\n  queue: max$"
         self.assertRegex(self.text, block)
 
     def test_the_job_holds_the_largest_budget_a_dispatch_may_ask(self):

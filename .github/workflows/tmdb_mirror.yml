@@ -26,8 +26,13 @@
 # Sweep at 10:00), so a dropped event or a skipped cron costs at most a day;
 # and on dispatch. An upstream Nightly Bot run started by a push or a pull
 # request only runs its tests, so it starts no run. One run at a time, and
-# one waiting: a later trigger replaces the waiting one, so the last run
-# always follows the last writer. A run with nothing new copies nothing and
+# the others wait their turn, up to 100 (queue: max, B5.28). Until then GitHub
+# kept one run waiting and the next trigger cancelled it, also a run whose job
+# the if then skips, since a run joins the group before its job's if is read:
+# a Backfills run of an option that writes no image could cancel a waiting
+# run, whose images came with the next writer or at 12:23. Since B5.27 a run
+# with nothing new is one call, so a few more runs in line cost almost
+# nothing. A run with nothing new copies nothing and
 # ends with left=0 in its SUMMARY; its pending then counts only what is never
 # fetched (a logo at another size, a name the ledger cannot hold). A run
 # stops itself at the time budget or the file cap, inside the job's 90
@@ -66,6 +71,7 @@ on:
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   tmdb-mirror:

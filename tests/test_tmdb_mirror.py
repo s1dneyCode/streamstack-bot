@@ -102,6 +102,7 @@ class _Table:
             db.threads.add(("upsert", threading.get_ident()))
             if db.upsert_error is not None:
                 raise db.upsert_error
+            db.uploaded_at_write.append(len(db.uploads))   # how many files were up when this write came
             db.upserts.append((self.name, [dict(r) for r in rows], on_conflict))
             for r in rows:
                 db.ledger[(r["size"], r["file"])] = dict(r)
@@ -133,6 +134,7 @@ class _Db:
         self.rpc_errors = {k: list(v) if isinstance(v, list) else [v] for k, v in (rpc_errors or {}).items()}
         self.upsert_error, self.fail_uploads = upsert_error, fail_uploads
         self.rpc_calls, self.upserts, self.table_ops, self.uploads, self.threads = [], [], [], [], set()
+        self.uploaded_at_write = []
         self.client = self
         self.storage = types.SimpleNamespace(from_=lambda name: _Bucket(self, name))
 
@@ -440,6 +442,8 @@ class LedgerTest(unittest.TestCase):
         cdn = _Cdn(default=(200, PHOTO, "image/jpeg"))
         _run(db, cdn, workers=4)
         self.assertEqual([len(rows) for _, rows, _ in db.upserts], [500, 500, 200])
+        # DURING the run, not only at its end: chunks of 16 files, a write once 500 rows wait (B5.28).
+        self.assertEqual(db.uploaded_at_write, [512, 1008, 1200])
         self.assertEqual({(name, conflict) for name, _, conflict in db.upserts}, {("tmdb_image_mirror", "size,file")})
         self.assertEqual(len(db.ledger), 1200)
         # The breaker ends the run: what landed before it is still written, at the end.
