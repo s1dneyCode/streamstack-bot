@@ -1,7 +1,8 @@
 """
 The titles' logos, trailers and photos (RUN B5.25 · 1): every title is asked
 again around its release, so its logo, photos and trailer arrive; and its
-trailers come in its own language when TMDB has no trailer in English.
+trailers come in its own language when TMDB has no trailer in English. Since
+B5.31 a new season brings its own trailer too (THE NEW SEASONS below).
 
 WHY. The enrichment asks TMDB once per title, the day the queue serves it,
 and never again. A title enters the catalogue weeks or months before it
@@ -54,6 +55,42 @@ counted in missing.
   - backdrop_path (TMDB's relative path, as backfill_backdrops writes it), only
     for a recent title that has none.
 No mark, no column, no cursor: the next run asks again.
+
+THE NEW SEASONS (B5.31). TMDB keeps the trailers of a season from 2 on under
+the season, not under the show, and the walk above asks only the show: on
+30/12, of 955 seasons from 2 on, aired since June 2025, of the catalogue's
+shows with popularity 5 or more, 26 had a video of that season, and Only
+Murders in the Building opened on its 2021 trailer. So the enrichment, right
+after fill_titles, runs a second walk, fill_season_trailers:
+  - Who: media_seasons numbered above 1 with air_date from RECENT_DAYS days
+    ago on, those to come included (air_date is text, so the comparison is
+    on the ISO text; a season without a date is out), in keyset pages by id;
+    only the shows of public.media_catalogue (read CHUNK ids at a time), the
+    most popular first; then read_chunk as above (enriched, not gone from
+    TMDB, the keys each holds), rows of type tv only. All of it is read
+    before the first request: a failed read is one line and one error, and
+    no season is asked.
+  - What: one request per season, the newest season first,
+    /tv/{id}/season/{n}/videos with include_video_language "en", or
+    "en,{original_language}". A 404 is quiet and counted in missing; an
+    answer whose results is not a list is an error, nothing written.
+  - What lands: the rule above, one helper for both walks (new_trailers):
+    get_videos with the show's language, only the keys the show does not
+    hold, a Teaser only when it holds no video at all, counting what a newer
+    season has just brought. Stored under the show (upsert_trailers);
+    nothing is deleted.
+  - A season that fails is that show's error, and its other seasons are
+    still asked.
+  - Limits: SEASONS_BUDGET_MIN, the same WORKERS, the same pool loop (_walk:
+    one loop, two callers), MAX_FAILURES_IN_A_ROW failed shows in a row,
+    TMDB's 401. Season 1 is not asked (its trailers come with the show), nor
+    a season older than RECENT_DAYS, nor anything by hand.
+  - Its line: one per show written or failed (the seasons, what landed or
+    why not), then `[ENRICH] SEASON_TRAILERS shows= asked= trailers=
+    missing= errors= left=`, right after TITLE_MEDIA (asked counts the
+    requests, trailers the shows that got one, missing the seasons TMDB
+    answered 404, errors the shows that failed, left the shows not reached).
+    In the enrichment it keeps the title walk's guarantees (THE TRAPS).
 
 THE TRAPS.
   - A photo's address is carousels/{tmdb_id}/{n}.jpg, and a group's banner may
@@ -121,6 +158,9 @@ MEDIA_COLUMNS = ("id, tmdb_id, title, media_type, original_language, release_dat
                  "carousel_images, backdrop_path, enriched_at")
 STAT_KEYS = ("titles", "asked", "trailers", "original_language", "logos", "photos", "wide", "only_unofficial",
              "missing", "errors", "left")
+SEASONS_BUDGET_MIN = 10        # the enrichment's walk of the new seasons (B5.31)
+SEASON_COLUMNS = "id, media_id, season_number, air_date"
+SEASON_KEYS = ("shows", "asked", "trailers", "missing", "errors", "left")
 COUNTED = ("logos", "trailers", "original_language", "photos", "wide", "only_unofficial")
 
 
@@ -145,6 +185,17 @@ def empty_stats() -> dict:
 def title_media_line(prefix: str, stats: dict) -> str:
     """The walk's line: `<prefix> TITLE_MEDIA titles=N … left=N`."""
     return f"{prefix} TITLE_MEDIA " + " ".join(f"{key}={stats[key]}" for key in STAT_KEYS)
+
+
+def empty_season_stats() -> dict:
+    stats = dict.fromkeys(SEASON_KEYS, 0)
+    stats["stopped"] = False
+    return stats
+
+
+def season_trailers_line(prefix: str, stats: dict) -> str:
+    """The seasons' line: `<prefix> SEASON_TRAILERS shows=N … left=N`."""
+    return f"{prefix} SEASON_TRAILERS " + " ".join(f"{key}={stats[key]}" for key in SEASON_KEYS)
 
 
 def _said(exc: BaseException) -> str:
@@ -190,8 +241,13 @@ def catalogue_order(db: SupabaseClient, since: str | None) -> list:
     Read in keyset pages by id (the view's unique index); a failed page raises."""
     narrow = (lambda query: query.gte("release_date", since)) if since else (lambda query: query)
     rows = db._pages_by_id("media_catalogue", CATALOGUE_COLUMNS, narrow)
-    rows.sort(key=lambda r: (r.get("popularity") is None, -float(r.get("popularity") or 0.0), str(r["id"])))
-    return [r["id"] for r in rows]
+    return [r["id"] for r in _most_popular_first(rows)]
+
+
+def _most_popular_first(rows: list) -> list:
+    """The rows by popularity, highest first, a missing popularity last, then by id."""
+    return sorted(rows, key=lambda r: (r.get("popularity") is None, -float(r.get("popularity") or 0.0),
+                                       str(r["id"])))
 
 
 def read_chunk(db: SupabaseClient, ids: list) -> tuple[dict, dict]:
@@ -207,6 +263,21 @@ def read_chunk(db: SupabaseClient, ids: list) -> tuple[dict, dict]:
         for trailer in trailers:
             keys.setdefault(trailer["media_id"], set()).add(trailer["youtube_key"])
     return by_id, keys
+
+
+def new_trailers(chosen: list, keys: set) -> list:
+    """B5.30's rule, one for both walks: of the videos get_videos chose,
+    those whose key the title does not hold, each once; a Teaser only when
+    the title holds no video at all (*keys* empty). A new Trailer always."""
+    new, seen = [], set(keys)
+    for video in chosen:
+        key = video.get("key")
+        if keys and video.get("type") == "Teaser":
+            continue                    # a teaser lands only in a title that holds no video at all
+        if key and key not in seen:
+            seen.add(key)
+            new.append(video)
+    return new
 
 
 def _failed(result: dict, prefix: str, name: str, error: str) -> dict:
@@ -262,14 +333,7 @@ def fill_title(db: SupabaseClient, tmdb: TmdbClient, row: dict, keys: set, recen
     if recent or not keys:
         try:
             chosen = tmdb.get_videos(tmdb_id, media_type, data=videos_block, original_language=language)
-            new, seen = [], set(keys)
-            for video in chosen:
-                key = video.get("key")
-                if keys and video.get("type") == "Teaser":
-                    continue                    # a teaser lands only in a title that holds no video at all
-                if key and key not in seen:
-                    seen.add(key)
-                    new.append(video)
+            new = new_trailers(chosen, keys)
             if new:
                 db.upsert_trailers(media_id=row["id"], trailers=new)
                 spoken = str(new[0].get("iso_639_1") or "?")
@@ -345,6 +409,56 @@ def _count(stats: dict, result: dict):
     return False
 
 
+def _walk(n: int, entry, count, stats: dict, *, started: float, budget_min: float, clock, workers: int,
+          prefix: str, label: str, noun: str, thread_name: str) -> None:
+    """The pool's loop, one for both walks. entry(pool, i) gives item i, in
+    order: a Future it submitted to the pool, or a result already known; at
+    most *workers* in flight and CHUNK in the window, the budget checked
+    before each item. The main thread reads the results in that order,
+    prints each one's line and counts it (count returns True for a failure,
+    False for an answer, None when the count of failures in a row stays).
+    MAX_FAILURES_IN_A_ROW failures in a row, or the budget, stop it, and
+    stats' left says how many items are left. TMDB's 401 from a worker comes
+    back here as SystemExit, and passes."""
+    in_a_row, next_i, in_flight, budget_hit = 0, 0, 0, False
+    window: deque = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_name) as pool:
+        while True:
+            while not budget_hit and next_i < n and in_flight < workers and len(window) < CHUNK:
+                if clock() - started >= budget_min * 60:
+                    budget_hit = True
+                    break
+                item = entry(pool, next_i)
+                if isinstance(item, Future):
+                    in_flight += 1
+                window.append((next_i, item))
+                next_i += 1
+            if not window:
+                break
+            i, item = window.popleft()
+            if isinstance(item, Future):
+                in_flight -= 1
+                result = item.result()       # TMDB's 401 from a worker comes back here as SystemExit
+            else:
+                result = item
+            if result.get("line"):
+                print(result["line"])
+            failed = count(stats, result)
+            if failed is True:
+                in_a_row += 1
+            elif failed is False:
+                in_a_row = 0
+            if in_a_row >= MAX_FAILURES_IN_A_ROW:
+                stats["left"] = n - i - 1
+                stats["stopped"] = True
+                print(f"{prefix} {label}: {MAX_FAILURES_IN_A_ROW} failures in a row; stopping with "
+                      f"{stats['left']} {noun} left.")
+                break
+    if budget_hit and not stats["stopped"]:
+        stats["left"] = n - next_i
+        print(f"{prefix} {label}: time budget of {budget_min} min reached; {stats['left']} {noun} left.")
+
+
 def fill_titles(db: SupabaseClient, tmdb: TmdbClient, today: date, *, recent_only: bool, budget_min: float,
                 clock, make_db, workers: int = WORKERS, prefix: str = PREFIX) -> dict:
     """The whole walk; returns its counts (STAT_KEYS, and `stopped`). Never
@@ -404,43 +518,144 @@ def fill_titles(db: SupabaseClient, tmdb: TmdbClient, today: date, *, recent_onl
             return {"kind": "complete", "line": None}
         return pool.submit(work, row, keys, recent)
 
-    in_a_row, next_i, in_flight, budget_hit = 0, 0, 0, False
-    window: deque = deque()
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="title-media") as pool:
-        while True:
-            while not budget_hit and next_i < n and in_flight < workers and len(window) < CHUNK:
-                if clock() - started >= budget_min * 60:
-                    budget_hit = True
-                    break
-                item = entry(pool, next_i)
-                if isinstance(item, Future):
-                    in_flight += 1
-                window.append((next_i, item))
-                next_i += 1
-            if not window:
-                break
-            i, item = window.popleft()
-            if isinstance(item, Future):
-                in_flight -= 1
-                result = item.result()       # TMDB's 401 from a worker comes back here as SystemExit
+    _walk(n, entry, _count, stats, started=started, budget_min=budget_min, clock=clock, workers=workers,
+          prefix=prefix, label="Title media", noun="title(s)", thread_name="title-media")
+    return stats
+
+
+def recent_seasons(db: SupabaseClient, since: str) -> dict:
+    """{media_id: its season numbers, the newest first} of the seasons from 2
+    on aired on or after *since*: air_date is text, so the comparison is on
+    the ISO text; a season to come is in, one without a date is not. Read in
+    keyset pages by id; a failed page raises."""
+    rows = db._pages_by_id("media_seasons", SEASON_COLUMNS,
+                           lambda query: query.gt("season_number", 1).gte("air_date", since))
+    numbers: dict = {}
+    for row in rows:
+        numbers.setdefault(row["media_id"], set()).add(int(row["season_number"]))
+    return {media_id: sorted(found, reverse=True) for media_id, found in numbers.items()}
+
+
+def shows_in_catalogue(db: SupabaseClient, ids) -> list:
+    """Those of *ids* that public.media_catalogue holds, the most popular
+    first (catalogue_order's order), read CHUNK ids at a time; a failed read
+    raises."""
+    ids, rows = sorted(ids), []
+    for start in range(0, len(ids), CHUNK):
+        part = ids[start:start + CHUNK]
+        rows += db._pages_by_id("media_catalogue", CATALOGUE_COLUMNS,
+                                lambda query, part=part: query.in_("id", part))
+    return [r["id"] for r in _most_popular_first(rows)]
+
+
+def fill_show_seasons(db: SupabaseClient, tmdb: TmdbClient, row: dict, numbers: list, keys: set,
+                      prefix: str = PREFIX) -> dict:
+    """One show: one request per season of *numbers* (the newest first) and
+    the trailers each brings that the show lacks, stored under the show
+    (B5.31). A season that fails is the show's error, and its other seasons
+    are still asked. Returns its result for the main thread (asked, missing,
+    trailers, its error, its line). Never raises but for TMDB's 401
+    (SystemExit)."""
+    tmdb_id = row["tmdb_id"]
+    name = f"«{row.get('title') or ''}» tv/{tmdb_id}"
+    language = str(row.get("original_language") or "").strip() or "en"
+    held = set(keys)
+    result = {"asked": 0, "missing": 0, "trailers": 0, "error": None, "line": None}
+    notes, errors = [], []
+    for number in numbers:
+        result["asked"] += 1
+        try:
+            answer = tmdb._get(f"/tv/{tmdb_id}/season/{number}/videos",
+                               params={"include_video_language": _video_language(language)},
+                               quiet_statuses=frozenset({404}))
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                result["missing"] += 1
+                notes.append(f"season {number} missing on TMDB (404)")
             else:
-                result = item
-            if result.get("line"):
-                print(result["line"])
-            failed = _count(stats, result)
-            if failed is True:
-                in_a_row += 1
-            elif failed is False:
-                in_a_row = 0
-            if in_a_row >= MAX_FAILURES_IN_A_ROW:
-                stats["left"] = n - i - 1
-                stats["stopped"] = True
-                print(f"{prefix} Title media: {MAX_FAILURES_IN_A_ROW} failures in a row; stopping with "
-                      f"{stats['left']} title(s) left.")
-                break
-    if budget_hit and not stats["stopped"]:
-        stats["left"] = n - next_i
-        print(f"{prefix} Title media: time budget of {budget_min} min reached; {stats['left']} title(s) left.")
+                errors.append(f"season {number}: {_said(exc)}")
+            continue
+        except Exception as exc:
+            errors.append(f"season {number}: {_said(exc)}")
+            continue
+        if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+            errors.append(f"season {number}: the answer carries no results; nothing written")
+            continue
+        try:
+            new = new_trailers(tmdb.get_videos(tmdb_id, "tv", data=answer, original_language=language), held)
+            if new:
+                db.upsert_trailers(media_id=row["id"], trailers=new)
+                held.update(video["key"] for video in new)     # what a newer season brought counts
+                result["trailers"] = 1
+                notes.append(f"season {number}: {len(new)} trailer(s) {new[0].get('iso_639_1') or '?'}")
+        except Exception as exc:
+            errors.append(f"season {number}: {_said(exc)}")
+    if errors:
+        result["error"] = "; ".join(errors)
+    if notes or errors:
+        line = f"{prefix} {name}: {'; '.join(notes) if notes else 'nothing landed'}"
+        result["line"] = line + (f"; error — {result['error']}" if errors else "")
+    return result
+
+
+def _count_show(stats: dict, result: dict) -> bool:
+    """Adds one show's result to the counts. Returns True for a failure,
+    False for an answer (a show whose seasons all answered 404 included)."""
+    stats["shows"] += 1
+    for key in ("asked", "missing", "trailers"):
+        stats[key] += result[key]
+    if result["error"]:
+        stats["errors"] += 1
+        return True
+    return False
+
+
+def fill_season_trailers(db: SupabaseClient, tmdb: TmdbClient, today: date, *, budget_min: float, clock, make_db,
+                         workers: int = WORKERS, prefix: str = PREFIX) -> dict:
+    """The new seasons' walk (B5.31); returns its counts (SEASON_KEYS, and
+    `stopped`). Everything is read before the first request: a failed read
+    is one line and one error, and no season is asked. Never raises but for
+    TMDB's 401 (SystemExit)."""
+    stats = empty_season_stats()
+    started = clock()
+    since = (today - timedelta(days=RECENT_DAYS)).isoformat()
+    try:
+        seasons = recent_seasons(db, since)
+        order = shows_in_catalogue(db, list(seasons))
+        shows = []
+        for start in range(0, len(order), CHUNK):
+            part = order[start:start + CHUNK]
+            rows, keys = read_chunk(db, part)
+            shows += [(rows[media_id], seasons[media_id], keys.get(media_id, set())) for media_id in part
+                      if media_id in rows and rows[media_id].get("media_type") == "tv"]
+    except Exception as exc:
+        stats["errors"] += 1
+        stats["stopped"] = True
+        print(f"{prefix} Season trailers: the seasons, the catalogue or the shows could not be read — "
+              f"{_said(exc)}; no season asked.")
+        return stats
+    n = len(shows)
+    workers = max(1, int(workers))
+    print(f"{prefix} Season trailers: {n} show(s) with a season from 2 on aired since {since} or still to come "
+          f"({sum(len(numbers) for _, numbers, _ in shows)} season(s)), the most popular first; "
+          f"{workers} worker(s), a budget of {budget_min} min.")
+
+    local = threading.local()
+
+    def work(row, numbers, keys):
+        show_db = getattr(local, "db", None)
+        if show_db is None:
+            show_db = local.db = make_db()
+        try:
+            return fill_show_seasons(show_db, tmdb, row, numbers, keys, prefix)
+        except Exception as exc:     # a bug of ours is that show's error, never the walk's end
+            error = _said(exc)
+            return {"asked": 0, "missing": 0, "trailers": 0, "error": error,
+                    "line": f"{prefix} «{row.get('title') or ''}» tv/{row.get('tmdb_id')}: error — {error}"}
+
+    _walk(n, lambda pool, i: pool.submit(work, *shows[i]), _count_show, stats, started=started,
+          budget_min=budget_min, clock=clock, workers=workers, prefix=prefix, label="Season trailers",
+          noun="show(s)", thread_name="season-trailers")
     return stats
 
 

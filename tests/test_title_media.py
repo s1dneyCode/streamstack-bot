@@ -30,11 +30,13 @@ the title's own language.
      it stopped itself or could not read the catalogue, and a budget of 170
      minutes; no line carries a key;
   T6 the enrichment's main: the walk after the titles and before the
-     SUMMARY's count and the refresh, its line right after COUNTRIES; a walk
-     that fails never fails the run, never reaches the SUMMARY's errors= and
-     never holds back enriched_at; its 401 still ends the run; Steps 2+3 send
-     include_video_language only for a title not in English, and keep the
-     trailer of the title's own language when there is no English one;
+     SUMMARY's count and the refresh, its line right after COUNTRIES; then
+     the new seasons' walk (B5.31), ten minutes, its line right after
+     TITLE_MEDIA; either walk failing never fails the run, never reaches the
+     SUMMARY's errors= and never holds back enriched_at, and the 401 of
+     either still ends the run; Steps 2+3 send include_video_language only
+     for a title not in English, and keep the trailer of the title's own
+     language when there is no English one;
   T7 backfills.yml carries `title-media` once, just above more-countries, and
      its job runs python -m bot.title_media with the three secrets on that
      step only; the module's numbers;
@@ -45,7 +47,20 @@ the title's own language.
      held, nothing; a trailer offered and a teaser held, the trailer lands;
      a teaser with no date goes last; for a title not in English, English
      first within each kind (an English trailer over one in its own
-     language, an English teaser over one in its own language).
+     language, an English teaser over one in its own language);
+  T9 a new season brings its own trailer (B5.31): only the seasons from 2
+     on aired in the last 90 days or to come (91 days, season 1, the
+     specials and a season without a date out), of the shows in the
+     catalogue, enriched and not gone (nor a movie's row); the exact
+     requests, the most popular show first and its newest season first, in
+     the show's own language; what lands is B5.30's rule, under the show (an
+     unofficial video never, a teaser only in a show that holds nothing, not
+     after another season brought a trailer); a 404 is missing; a second run
+     writes nothing; 250 shows, none left out, all read before the first
+     request;
+  T10 its limits: 25 failures in a row, the budget, one season failing
+     beside a good one, an answer without results, a failed read of each
+     table, TMDB's 401 from a worker, and no key in any line.
 
 Fakes only: tests/test_episodes.py's database (tables as lists, every
 operation recorded, a select answering only the columns it asks for, in no
@@ -77,7 +92,7 @@ from bot.tmdb import TmdbClient
 from tests.test_backfill_dark_logos import _job
 from tests.test_enrich_states import FAKE_ENV, _FakeClient
 from tests.test_enrich_states import _row as _enrich_row
-from tests.test_episodes import _Clock, _Store
+from tests.test_episodes import _Clock, _season, _Store
 from tests.test_episodes import _Db as _EpisodesDb
 from tests.test_workflow_backfill_regions import BACKFILLS, SECRETS, WORKFLOWS, _options
 from tests.test_workflow_posters_hd import secrets_named, step_env, steps
@@ -293,7 +308,7 @@ class ProxiesTest(unittest.TestCase):
 
 class TrailerLanguageTest(unittest.TestCase):
 
-    def test_t2_english_wins_an_unofficial_one_never_lands_and_is_counted(self):
+    def test_t2_a_trailer_in_its_own_language_wins_an_unofficial_one_never_lands_and_is_counted(self):
         anime = _media("m-anime", 700, "Anime", media_type="tv", language="ja", release=day(-10), popularity=9.0,
                        logo=HAVE_LOGO, photos=_photos(700, [0]))
         plain = _media("m-plain", 701, "Plain", language="en", release=day(-10), popularity=8.0,
@@ -539,7 +554,7 @@ class _EnrichTmdb:
         return None, None
 
 
-def _enrich_main(tmdb, walk=None):
+def _enrich_main(tmdb, walk=None, seasons=None):
     client = _FakeClient(queue=[_enrich_row()], tables={"media_trailers": [], "media_credits": [{"media_id": 0}],
                                                        "streaming_availability": []})
     upserted, calls = [], []
@@ -553,6 +568,12 @@ def _enrich_main(tmdb, walk=None):
             return walk(*args, **kwargs)
         return mod.empty_stats()
 
+    def fake_seasons(*args, **kwargs):
+        calls.append(("seasons", args, kwargs))
+        if seasons is not None:
+            return seasons(*args, **kwargs)
+        return mod.empty_season_stats()
+
     out = io.StringIO()
     with mock.patch.dict(os.environ, FAKE_ENV, clear=True), \
             mock.patch.object(sys, "argv", ["enrich_new_titles"]), \
@@ -560,6 +581,7 @@ def _enrich_main(tmdb, walk=None):
             mock.patch.object(enrich_new_titles, "TmdbClient", lambda **kw: tmdb), \
             mock.patch.object(enrich_new_titles.time, "sleep", lambda s: None), \
             mock.patch.object(enrich_new_titles, "fill_titles", fake_walk), \
+            mock.patch.object(enrich_new_titles, "fill_season_trailers", fake_seasons), \
             mock.patch.object(enrich_new_titles, "count_remaining", lambda d: calls.append(("count",)) or 0), \
             mock.patch.object(enrich_new_titles, "refresh_materialized_caches", lambda: calls.append(("refresh",))), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -569,6 +591,7 @@ def _enrich_main(tmdb, walk=None):
 
 ZERO_LINE = ("[ENRICH] TITLE_MEDIA titles=0 asked=0 trailers=0 original_language=0 logos=0 photos=0 wide=0 "
              "only_unofficial=0 missing=0 errors=0 left=0")
+SEASONS_ZERO_LINE = "[ENRICH] SEASON_TRAILERS shows=0 asked=0 trailers=0 missing=0 errors=0 left=0"
 
 
 class EnrichmentTest(unittest.TestCase):
@@ -581,14 +604,19 @@ class EnrichmentTest(unittest.TestCase):
                                                         "include_video_language": "en,es"}))
         self.assertEqual(db.upserted, [("row-1", ["esOfficial"])])
         # The walk after the titles, before the SUMMARY's count and the refresh; recent only, 20 minutes.
-        self.assertEqual([c[0] for c in calls], ["walk", "count", "refresh"])
+        # Then the new seasons' walk (B5.31), ten minutes, its line right after TITLE_MEDIA.
+        self.assertEqual([c[0] for c in calls], ["walk", "seasons", "count", "refresh"])
         _, args, kwargs = calls[0]
         self.assertEqual(args[:2], (db, tmdb))
         self.assertIsInstance(args[2], date)
         self.assertEqual((kwargs["recent_only"], kwargs["budget_min"], kwargs["prefix"]), (True, 20, "[ENRICH]"))
+        _, args, kwargs = calls[1]
+        self.assertEqual(args[:2], (db, tmdb))
+        self.assertIsInstance(args[2], date)
+        self.assertEqual((kwargs["budget_min"], kwargs["prefix"]), (10, "[ENRICH]"))
         lines = out.splitlines()
         countries = next(i for i, line in enumerate(lines) if line.startswith("[ENRICH] COUNTRIES "))
-        self.assertEqual(lines[countries + 1], ZERO_LINE)
+        self.assertEqual(lines[countries + 1:countries + 3], [ZERO_LINE, SEASONS_ZERO_LINE])
 
         # An English title: no language parameter, and the English trailer.
         tmdb = _EnrichTmdb("en", [_video("enTeaser", "en", kind="Teaser"), _video("deTrailer", "de")])
@@ -600,7 +628,7 @@ class EnrichmentTest(unittest.TestCase):
         def broken(*args, **kwargs):
             raise RuntimeError("TMDB down for url: https://api.themoviedb.org/3/movie/1?api_key=fake-tmdb-key")
         calls, db, client, out = _enrich_main(_EnrichTmdb("en"), walk=broken)
-        self.assertEqual([c[0] for c in calls], ["walk", "count", "refresh"])
+        self.assertEqual([c[0] for c in calls], ["walk", "seasons", "count", "refresh"])
         summary = next(line for line in out.splitlines() if line.startswith("[ENRICH] SUMMARY "))
         self.assertIn(" errors=0 ", summary)
         self.assertIn(" enriched=1 ", summary)
@@ -613,6 +641,24 @@ class EnrichmentTest(unittest.TestCase):
             raise SystemExit(1)
         with self.assertRaises(SystemExit):
             _enrich_main(_EnrichTmdb("en"), walk=refused)
+
+        # The seasons' walk failing never fails the run either; its line says errors=1.
+        def broken_seasons(*args, **kwargs):
+            raise RuntimeError("TMDB down for url: https://api.themoviedb.org/3/tv/1/season/2/videos"
+                               "?api_key=fake-tmdb-key")
+        calls, db, client, out = _enrich_main(_EnrichTmdb("en"), seasons=broken_seasons)
+        self.assertEqual([c[0] for c in calls], ["walk", "seasons", "count", "refresh"])
+        summary = next(line for line in out.splitlines() if line.startswith("[ENRICH] SUMMARY "))
+        self.assertIn(" errors=0 ", summary)
+        self.assertIn(" enriched=1 ", summary)
+        self.assertTrue([p for p in client.media_payloads if "enriched_at" in p])
+        self.assertIn(ZERO_LINE, out.splitlines())
+        self.assertIn(SEASONS_ZERO_LINE.replace("errors=0", "errors=1"), out.splitlines())
+        self.assertNotIn("fake-tmdb-key", out)
+
+        # Its 401 still ends the run.
+        with self.assertRaises(SystemExit):
+            _enrich_main(_EnrichTmdb("en"), seasons=refused)
 
 
 # ── T7 ────────────────────────────────────────────────────────────────────────
@@ -695,6 +741,234 @@ class TeasersTest(unittest.TestCase):
                          ["enTrailer"])
         self.assertEqual([v["key"] for v in client.get_videos(1, "tv", data=teasers, original_language="ja")],
                          ["spotApr10"])
+
+
+# ── T9, T10: the new seasons' trailers (B5.31) ────────────────────────────────
+
+SEASON_COUNT_KEYS = ("shows", "asked", "trailers", "missing", "errors", "left")
+
+
+def _season_counts(**kw) -> dict:
+    base = dict.fromkeys(SEASON_COUNT_KEYS, 0)
+    base.update(kw)
+    return base
+
+
+def _season_pick(stats: dict) -> dict:
+    return {key: stats[key] for key in SEASON_COUNT_KEYS}
+
+
+class _SeasonTmdb(_Tmdb):
+    """Canned /tv/{id}/season/{n}/videos answers by (tmdb_id, n), no video
+    when none is given; missing, fail and exit_on take a tmdb_id or a
+    (tmdb_id, n); every request recorded with its parameters."""
+
+    def _get(self, path, params=None, retries=3, quiet_statuses=frozenset()):
+        with self._lock:
+            self.asked.append((path, dict(params or {})))
+            self.quiet[path] = frozenset(quiet_statuses)
+        parts = path.strip("/").split("/")
+        tmdb_id, number = int(parts[1]), int(parts[3])
+        if self.on_ask is not None:
+            self.on_ask(tmdb_id)
+        url = f"https://api.themoviedb.org/3{path}?api_key=fake-tmdb-key"
+
+        def hit(where):
+            return tmdb_id in where or (tmdb_id, number) in where
+
+        if hit(self.exit_on):
+            print(f"[TMDB] ERROR: 401 Unauthorized for https://api.themoviedb.org/3{path} — TMDb refused "
+                  "TMDB_API_KEY; stopping the run (exit 1).")
+            raise SystemExit(1)
+        if hit(self.fail):
+            raise requests.HTTPError(f"500 Server Error: Internal Server Error for url: {url}",
+                                     response=SimpleNamespace(status_code=500))
+        if hit(self.missing):
+            raise requests.HTTPError(f"404 Client Error: Not Found for url: {url}",
+                                     response=SimpleNamespace(status_code=404))
+        return copy.deepcopy(self.answers.get((tmdb_id, number), {"id": number, "results": []}))
+
+
+def _tv(media_id, tmdb_id, title, language="en", popularity=1.0, **kw):
+    """A show that first aired long ago, with its logo and a photo."""
+    return _media(media_id, tmdb_id, title, media_type="tv", language=language, release=day(-2000),
+                  popularity=popularity, logo=HAVE_LOGO, photos=_photos(tmdb_id, [0]), **kw)
+
+
+def _season_store(shows, seasons, catalogue=None, trailers=()):
+    store = _store(shows, catalogue=catalogue, trailers=trailers)
+    store.tables["media_seasons"] = [dict(s) for s in seasons]
+    return store
+
+
+def _fill_seasons(store, tmdb, budget_min=10, clock=None, workers=1, prefix="[ENRICH]"):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        stats = mod.fill_season_trailers(_Db(store), tmdb, TODAY, budget_min=budget_min,
+                                         clock=clock or (lambda: 0.0), make_db=lambda: _Db(store),
+                                         workers=workers, prefix=prefix)
+    return stats, out.getvalue()
+
+
+def _videos_path(tmdb_id, number) -> str:
+    return f"/tv/{tmdb_id}/season/{number}/videos"
+
+
+def _spot(key, published):
+    return dict(_video(key, "en", kind="Teaser"), published_at=published)
+
+
+class SeasonTrailersTest(unittest.TestCase):
+
+    def test_t9_a_new_season_brings_its_own_trailer(self):
+        murders = _tv("m-murders", 1001, "Murders", popularity=90.0)
+        anime = _tv("m-anime", 1002, "Anime Show", language="ja", popularity=80.0)
+        teasers = _tv("m-teasers", 1003, "Teasers Only", popularity=70.0)
+        holder = _tv("m-holder", 1004, "Holds A Video", popularity=60.0)
+        lost = _tv("m-lost", 1008, "Season Not On TMDB", popularity=50.0)
+        outside = _tv("m-outside", 1005, "Outside The Catalogue", popularity=99.0)
+        gone = _tv("m-gone", 1006, "Gone", popularity=98.0, missing=True)
+        raw = _tv("m-raw", 1007, "Not Enriched", popularity=97.0, enriched=False)
+        film = _media("m-film", 1009, "A Movie", release=day(-5), popularity=96.0, logo=HAVE_LOGO,
+                      photos=_photos(1009, [0]))
+        shows = [murders, anime, teasers, holder, lost, outside, gone, raw, film]
+        seasons = [
+            _season("s-m0", "m-murders", 0, 3, day(-5)),       # the specials: out
+            _season("s-m1", "m-murders", 1, 8, day(-5)),       # season 1: out (its trailers come with the show)
+            _season("s-m4", "m-murders", 4, 8, day(-91)),      # 91 days ago: out
+            _season("s-m5", "m-murders", 5, 8, day(-90)),      # 90 days ago: in
+            _season("s-m6", "m-murders", 6, 8, day(30)),       # to come: in
+            _season("s-m7", "m-murders", 7, 0, None),          # no date: out
+            _season("s-a2", "m-anime", 2, 12, day(-20)),
+            _season("s-t3", "m-teasers", 3, 10, day(-3)),
+            _season("s-h2", "m-holder", 2, 10, day(-3)),
+            _season("s-l2", "m-lost", 2, 10, day(-1)),
+            _season("s-o2", "m-outside", 2, 10, day(-1)),
+            _season("s-g2", "m-gone", 2, 10, day(-1)),
+            _season("s-r2", "m-raw", 2, 10, day(-1)),
+            _season("s-f2", "m-film", 2, 10, day(-1)),
+        ]
+        store = _season_store(shows, seasons, catalogue=[s for s in shows if s is not outside],
+                              trailers=[_trailer("m-holder", "heldVideo")])
+        tmdb = _SeasonTmdb({
+            (1001, 6): {"id": 6, "results": [_spot("s6Teaser", "2031-04-20T00:00:00.000Z"), _video("s6Trailer", "en")]},
+            (1001, 5): {"id": 5, "results": [_video("s5Fan", "en", official=False),
+                                             _spot("s5Teaser", "2031-01-02T00:00:00.000Z")]},
+            (1002, 2): {"id": 2, "results": [_video("jaTrailer", "ja"), _video("enFan", "en", official=False)]},
+            (1003, 3): {"id": 3, "results": [_spot("t3Old", "2031-03-01T00:00:00.000Z"),
+                                             _spot("t3New", "2031-04-01T00:00:00.000Z")]},
+            (1004, 2): {"id": 2, "results": [_video("heldVideo", "en"), _spot("h2Teaser", "2031-04-01T00:00:00.000Z")]},
+        }, missing={(1008, 2)})
+
+        stats, out = _fill_seasons(store, tmdb)
+
+        # The exact requests: the most popular show first, its newest season first, in the show's own language.
+        en, ja = {"include_video_language": "en"}, {"include_video_language": "en,ja"}
+        self.assertEqual(tmdb.asked, [(_videos_path(1001, 6), en), (_videos_path(1001, 5), en),
+                                      (_videos_path(1002, 2), ja), (_videos_path(1003, 3), en),
+                                      (_videos_path(1004, 2), en), (_videos_path(1008, 2), en)])
+        self.assertEqual([path for path, quiet in tmdb.quiet.items() if 404 in quiet], [p for p, _ in tmdb.asked])
+        held = lambda media_id: [r["youtube_key"] for r in store.rows("media_trailers", media_id=media_id)]
+        # Season 6's trailer lands under the show; season 5's teaser does not, since season 6 has just brought a
+        # trailer; an unofficial video never lands.
+        self.assertEqual(held("m-murders"), ["s6Trailer"], out)
+        self.assertEqual(held("m-anime"), ["jaTrailer"])               # the show's own language
+        self.assertEqual(held("m-teasers"), ["t3New", "t3Old"])        # a show that holds nothing: its teasers
+        self.assertEqual(held("m-holder"), ["heldVideo"])              # it holds a video: no teaser, no key twice
+        for media_id in ("m-lost", "m-outside", "m-gone", "m-raw", "m-film"):
+            self.assertEqual(held(media_id), [], media_id)
+        upserted = {r["media_id"] for e in store.log if e[:2] == ("upsert", "media_trailers") for r in e[2]}
+        self.assertEqual(upserted, {"m-murders", "m-anime", "m-teasers"})     # positive control
+        self.assertEqual(_season_pick(stats), _season_counts(shows=5, asked=6, trailers=3, missing=1))
+        self.assertTrue([line for line in out.splitlines() if "tv/1008" in line and "missing" in line], out)
+
+        # A second run asks the same and writes nothing.
+        before = len(_writes(store))
+        stats, out = _fill_seasons(store, tmdb)
+        self.assertEqual(tmdb.asked[6:], tmdb.asked[:6])
+        self.assertEqual(_writes(store)[before:], [])
+        self.assertEqual(_season_pick(stats), _season_counts(shows=5, asked=6, missing=1))
+
+        # 250 shows, none left out, the most popular first; everything is read before the first request.
+        def popularity(i):
+            return float((i * 7919) % 250) + 0.5
+        many = [_tv(f"m-{i:05d}", 200000 + i, f"Show {i}", popularity=popularity(i)) for i in range(250)]
+        store = _season_store(many, [_season(f"s-{i:05d}", f"m-{i:05d}", 2, 8, day(-1)) for i in range(250)])
+        selects = lambda: sum(1 for entry in store.log if entry[0] == "select")
+        seen = []
+        tmdb = _SeasonTmdb(on_ask=lambda _: seen.append(selects()))
+        stats, _ = _fill_seasons(store, tmdb)
+        self.assertEqual(tmdb.ids(), [200000 + i for i in sorted(range(250), key=lambda i: -popularity(i))])
+        self.assertEqual(_season_pick(stats), _season_counts(shows=250, asked=250))
+        self.assertEqual(set(seen), {selects()})
+
+    def test_t10_failures_the_budget_a_failed_season_a_failed_read_and_the_401(self):
+        printed = []
+
+        def shows(count, base=1100):
+            rows = [_tv(f"m-{base + i}", base + i, f"Show {i}", popularity=1000.0 - i) for i in range(count)]
+            return rows, [_season(f"s-{base + i}", f"m-{base + i}", 2, 8, day(-1)) for i in range(count)]
+
+        # 25 failures in a row stop the walk, with the shows not reached left.
+        rows, seasons = shows(30)
+        stats, out = _fill_seasons(_season_store(rows, seasons), _SeasonTmdb(fail={1100 + i for i in range(25)}))
+        printed.append(out)
+        self.assertEqual((stats["asked"], stats["errors"], stats["left"], stats["stopped"]), (25, 25, 5, True))
+        self.assertIn("25 failures in a row", out)
+        self.assertIn("5 show(s) left", out)
+
+        # The time budget, checked before each show.
+        rows, seasons = shows(5)
+        clock = _Clock(minutes_per_show=1)
+        stats, out = _fill_seasons(_season_store(rows, seasons), _SeasonTmdb(on_ask=clock.tick), budget_min=2,
+                                   clock=clock)
+        printed.append(out)
+        self.assertEqual((stats["asked"], stats["left"], stats["stopped"]), (2, 3, False))
+        self.assertIn("time budget of 2 min reached; 3 show(s) left", out)
+
+        # One season failing beside a good one: that show's error, and its other season is still asked and
+        # written; an answer without results is an error, and nothing is written.
+        both = _tv("m-both", 1200, "Two Seasons", popularity=9.0)
+        bare = _tv("m-bare", 1201, "No Results", popularity=8.0)
+        store = _season_store([both, bare], [_season("s-b3", "m-both", 3, 8, day(-2)),
+                                             _season("s-b2", "m-both", 2, 8, day(-60)),
+                                             _season("s-n2", "m-bare", 2, 8, day(-2))])
+        tmdb = _SeasonTmdb({(1200, 2): {"id": 2, "results": [_video("b2Trailer", "en")]},
+                            (1201, 2): {"id": 2}}, fail={(1200, 3)})
+        stats, out = _fill_seasons(store, tmdb)
+        printed.append(out)
+        self.assertEqual([path for path, _ in tmdb.asked],
+                         [_videos_path(1200, 3), _videos_path(1200, 2), _videos_path(1201, 2)])
+        self.assertEqual([r["youtube_key"] for r in store.rows("media_trailers", media_id="m-both")], ["b2Trailer"])
+        self.assertEqual(store.rows("media_trailers", media_id="m-bare"), [])
+        self.assertEqual(_season_pick(stats), _season_counts(shows=2, asked=3, trailers=1, errors=2))
+        lines = out.splitlines()
+        self.assertEqual(len([l for l in lines if "tv/1200" in l and "season 3" in l and "error" in l]), 1, out)
+        self.assertEqual(len([l for l in lines if "tv/1201" in l and "error" in l]), 1, out)
+
+        # A failed read of each table: one line, one error, no season asked, nothing written.
+        rows, seasons = shows(3)
+        for table in ("media_seasons", "media_catalogue", "media", "media_trailers"):
+            store = _season_store(rows, seasons, trailers=[_trailer("m-1100", "k")])
+            store.refuse = lambda op, name, filters, table=table: op == "select" and name == table
+            tmdb = _SeasonTmdb()
+            stats, out = _fill_seasons(store, tmdb)
+            printed.append(out)
+            self.assertEqual(_season_pick(stats), _season_counts(errors=1), table)
+            self.assertEqual(tmdb.asked, [], table)
+            self.assertEqual(_writes(store), [], table)
+            self.assertEqual(len([l for l in out.splitlines() if "could not be read" in l]), 1, (table, out))
+
+        # TMDB's 401, from a worker, ends the run.
+        rows, seasons = shows(10)
+        with self.assertRaises(SystemExit):
+            _fill_seasons(_season_store(rows, seasons), _SeasonTmdb(exit_on={1105}), workers=8)
+
+        # No line carries a key (the fakes' errors quote both).
+        everything = "\n".join(printed)
+        self.assertIn("tv/1100", everything)
+        self.assertNotIn("fake-tmdb-key", everything)
+        self.assertNotIn("fake-supabase-key", everything)
 
 
 if __name__ == "__main__":

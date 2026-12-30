@@ -90,6 +90,17 @@ SUMMARY's errors=; TMDB's 401 still ends it. Its counts are the line
 photos= wide= only_unofficial= missing= errors= left=`, on its own after the
 COUNTRIES line.
 
+Right after it, since B5.31, comes the new seasons' walk (title_media's
+fill_season_trailers): TMDB keeps a season's trailers from season 2 on under
+the season, so the seasons from 2 on aired in the last 90 days, or still to
+come, of the catalogue's shows are asked, one request each
+(/tv/{id}/season/{n}/videos), the most popular show first and its newest
+season first, and the trailers they bring are stored under the show by the
+same rule (a Teaser only in a show that holds no video at all); a budget of
+10 minutes, in its own try, with the same guarantees. Its counts are the
+line `[ENRICH] SEASON_TRAILERS shows= asked= trailers= missing= errors=
+left=`, right after the TITLE_MEDIA line.
+
 Then comes the SUMMARY. Its remaining_null is read by
 count_remaining(): every row with enriched_at IS NULL AND tmdb_missing_at IS
 NULL, those the queue does not serve since the floor included (36,763 in
@@ -125,7 +136,8 @@ from .migrate_images import migrate_poster, migrate_carousel, download_image
 from .logo_luminance import luminance_for_logo
 from .image_cache_policy import cache_seconds_for
 from .main import refresh_materialized_caches
-from .title_media import NIGHTLY_BUDGET_MIN, empty_stats, fill_titles, title_media_line
+from .title_media import (NIGHTLY_BUDGET_MIN, SEASONS_BUDGET_MIN, empty_season_stats, empty_stats,
+                          fill_season_trailers, fill_titles, season_trailers_line, title_media_line)
 from .utils import redact_query
 
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
@@ -729,6 +741,25 @@ def main() -> None:
         media_stats = empty_stats()
         media_stats["errors"] = 1
 
+    # ── Season trailers (B5.31) ──────────────────────────────────────────
+    # TMDB keeps a season's trailers from season 2 on under the season, and
+    # the walk above asks only the show: the seasons from 2 on aired in the
+    # last 90 days, or still to come, are asked here, one request each, and
+    # their trailers are stored under the show by the same rule. Its own try,
+    # as the walk above: a failure never ends the run, never touches
+    # enriched_at and never reaches the SUMMARY's errors=; TMDB's 401 still
+    # ends it (SystemExit passes).
+    try:
+        season_stats = fill_season_trailers(
+            db, tmdb, date.today(), budget_min=SEASONS_BUDGET_MIN, clock=time.monotonic,
+            make_db=lambda: SupabaseClient(url=config["SUPABASE_URL"], key=config["SUPABASE_KEY"]),
+            prefix="[ENRICH]",
+        )
+    except Exception as exc:
+        print(f"[ENRICH] Season trailers: the walk failed — {redact_query(str(exc)) or type(exc).__name__}")
+        season_stats = empty_season_stats()
+        season_stats["errors"] = 1
+
     # ── Summary ──────────────────────────────────────────────────────────
     remaining_null = count_remaining(db)
     print(
@@ -744,6 +775,8 @@ def main() -> None:
     print(f"[ENRICH] COUNTRIES country_rows={stats['country_rows']} country_errors={stats['country_errors']}")
     # B5.25: the title media walk's counts, on a line of their own after COUNTRIES.
     print(title_media_line("[ENRICH]", media_stats))
+    # B5.31: the new seasons' counts, on a line of their own after TITLE_MEDIA.
+    print(season_trailers_line("[ENRICH]", season_stats))
 
     # B5.13: the work is done, so rebuild the app's views from it: the SAME
     # refresh the nightly bot runs (bot/main.py), whose failure never fails a
