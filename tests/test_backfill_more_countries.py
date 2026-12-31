@@ -2,7 +2,7 @@
 Unit tests for bot/backfill_more_countries.py (RUN B5.22): the ten new
 countries' platforms, release dates and certifications for the titles already
 in the catalog, on the regional backfill's ONE walker (bot/backfill_regions.run)
-with its own Walk — and the catalogue's door, which keeps its own eight.
+with its own Walk — and the catalogue's door, which keeps its own list.
 
   M1 one title, one request (the detail with watch/providers and its regional
      sub-resource appended, a 404 quiet): rows in the three tables for the ten
@@ -18,8 +18,9 @@ with its own Walk — and the catalogue's door, which keeps its own eight.
   M3 a detail without a valid watch/providers, or without the appended
      results list, is that title's error, never no_data; a valid answer with
      nothing for the ten is no_data and sends no write;
-  M4 the door reads its own eight (filters.DOOR_REGIONS): a title that must ask,
-     whose only provider is in GB, stays out; the same provider in CL lets it in;
+  M4 the door reads its own list (filters.DOOR_REGIONS, the countries the app
+     shows): a title that must ask, whose only provider is in SA, stays out;
+     the same provider in CL, or in GB (B5.26), lets it in;
   M5 backfills.yml carries more-countries once, just above episodes, and its job
      runs python -m bot.backfill_more_countries with the three secrets on that
      step only; the knobs default to 170 minutes and eight workers.
@@ -316,22 +317,26 @@ class TheWalkTest(unittest.TestCase):
 
 class TheDoorTest(unittest.TestCase):
 
-    def test_m4_the_door_keeps_its_own_eight(self):
-        self.assertEqual(filters.DOOR_REGIONS, THE_EIGHT)
-        self.assertNotEqual(filters.DOOR_REGIONS, CURATED_REGIONS)
+    def test_m4_the_door_reads_the_countries_the_app_shows(self):
+        # B5.26: every country the writers keep but SA, which the app does not show.
+        self.assertEqual(filters.DOOR_REGIONS, tuple(r for r in CURATED_REGIONS if r != "SA"))
+        self.assertIn("SA", CURATED_REGIONS)
         asking = {"title": "Quiet", "poster_path": "/q.jpg", "original_language": "en", "adult": False,
                   "vote_count": 10, "popularity": 1.0, "release_date": "2001-01-01"}
         today = date(2026, 12, 28)
         self.assertEqual(filters.door_verdict(asking, today=today), filters.DOOR_ASK)
         tmdb = _MTmdb()
-        in_britain = tmdb.get_watch_providers(1, "movie", data={"results": {"GB": {"flatrate": [_entry(8, "Netflix")]}}})
-        # The writers' parse now carries Britain...
-        self.assertEqual(in_britain["GB"]["flatrate"], ["Netflix"])
+
+        def only_in(region):
+            return tmdb.get_watch_providers(1, "movie", data={"results": {region: {"flatrate": [_entry(8, "Netflix")]}}})
+        # The writers' parse carries Saudi Arabia...
+        self.assertEqual(only_in("SA")["SA"]["flatrate"], ["Netflix"])
         # ...and the door does not read it: the title stays out.
-        self.assertFalse(filters.passes_catalogue_door(asking, in_britain, today=today))
-        # Control: the same provider in Chile lets it in.
-        in_chile = tmdb.get_watch_providers(1, "movie", data={"results": {"CL": {"flatrate": [_entry(8, "Netflix")]}}})
-        self.assertTrue(filters.passes_catalogue_door(asking, in_chile, today=today))
+        self.assertFalse(filters.passes_catalogue_door(asking, only_in("SA"), today=today))
+        # Controls: the same provider in a country the app shows lets it in, one it always showed or a new one.
+        for region in ("CL", "GB"):
+            with self.subTest(region=region):
+                self.assertTrue(filters.passes_catalogue_door(asking, only_in(region), today=today))
 
 
 class MoreCountriesJobTest(unittest.TestCase):

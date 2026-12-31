@@ -51,11 +51,12 @@ CURATED_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
 # ratings follows by itself, and bot/backfill_more_countries.py fills the ten
 # for the titles already in the catalogue. A detail call asks nothing more for
 # them; bot/refresh_renamed_providers.py, which walks a discover per country,
-# walks ten more. The app shows them later (version 68). The catalogue's door
-# does NOT read this constant: it keeps its own eight (filters.DOOR_REGIONS),
-# so a title known only in one of the ten does not come in through it. Nor
-# does the States rule (the enrichment's States step and backfill_states.py):
-# since B5.24 a title is streamable only for a row in filters.DOOR_REGIONS.
+# walks ten more. The app shows them since version 68, all but SA. The
+# catalogue's door does NOT read this constant: it keeps its own list, the
+# countries the app shows (filters.DOOR_REGIONS, seventeen since B5.26), so a
+# title known only in SA does not come in through it. Nor does the States rule
+# (the enrichment's States step and backfill_states.py): since B5.24 a title is
+# streamable only for a row in filters.DOOR_REGIONS.
 # Readers that ignore the country (the server's has_flatrate and has_rent_buy)
 # do count the ten's rows: backfill_more_countries.py's docstring says which.
 

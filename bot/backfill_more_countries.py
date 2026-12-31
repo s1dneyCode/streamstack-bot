@@ -59,14 +59,15 @@ country, as a row of the eight already does.
   - The provider writers set is_streamable_now from the US subscription only.
   - The enrichment's States step and backfill_states.py set it only from a row
     in one of filters.DOOR_REGIONS, the countries the app shows (B5.24; from
-    any row, in any country, until then), so a row of the ten makes no title
-    streamable.
+    any row, in any country, until then). Since B5.26 those countries are the
+    ten but SA, beside the eight.
   - The server keeps has_flatrate and has_rent_buy from every row, and the
     catalogue's floor and the enrichment's queue read them. That half is the
     server's, not the bot's.
 So a title whose only platform is in one of the ten does not become
-streamable when its rows land; whether it reaches the floor is the server's
-half. The door (filters.DOOR_REGIONS) decides only which new titles come in.
+streamable when its rows land, but at its next enrichment, and never for SA;
+whether it reaches the floor is the server's half. The door
+(filters.DOOR_REGIONS) decides which new titles come in.
 
 THE TRAP: upsert_streaming_availability prints a failed write and goes on, so
 the cursor would pass a title whose rows never landed. It also prints a line

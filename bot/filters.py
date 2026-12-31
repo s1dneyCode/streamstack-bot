@@ -118,17 +118,20 @@ _DOOR_SPAM_TITLE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
-# The countries whose providers count (B5.22): the door's own eight, written
-# out. tmdb.CURATED_REGIONS grew to eighteen so that the writers keep the ten
-# new countries (GB to AU); read here, those ten would let in titles nobody
-# asked for, known only in Britain or Germany, so the door keeps the eight it
-# was decided with on 14/12 and its answers do not change.
+# The countries whose providers count: the ones the app shows, written out
+# (B5.22) and never read from tmdb.CURATED_REGIONS, which also holds the
+# countries the writers keep and the app does not show: a title known only in
+# one of those would be a title nobody can look for. The eight of 14/12 were
+# joined by the nine of version 68 in B5.26 (GB to AU); SA stays out, because
+# the app does not offer it. This tuple, the server's catalogue floor
+# (media_deserves_catalogue) and the app's kRegionOptions grow together.
 # Since B5.24 it also decides what "streamable" counts: the enrichment's
 # States step and backfill_states.py set is_streamable_now only from a
-# streaming_availability row in one of these countries, the ones the app
-# shows, so a row in a country it does not show yet makes no title
-# streamable. Both import this tuple; nothing copies it.
-DOOR_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES")
+# streaming_availability row in one of these countries, so a row in a country
+# the app does not show makes no title streamable. Both import this tuple;
+# nothing copies it.
+DOOR_REGIONS = ("US", "MX", "BR", "AR", "CL", "CO", "PE", "ES",
+                "GB", "IE", "FR", "DE", "IT", "PT", "NL", "CA", "AU")
 
 # The provider kinds that count: a subscription, a rental or a purchase.
 DOOR_PROVIDER_KINDS = ("flatrate", "rent", "buy")

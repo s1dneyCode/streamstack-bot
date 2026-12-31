@@ -152,7 +152,8 @@ class StatesStreamableTest(unittest.TestCase):
         self.assertEqual(write.op("eq"), ("eq", ("id", "row-1"), {}))
         probe = next(q for q in client.executed if q.table == "streaming_availability")
         self.assertEqual(probe.ops, [("select", ("media_id",), {}), ("eq", ("media_id", "row-1"), {}),
-                                     ("in_", ("region", ["US", "MX", "BR", "AR", "CL", "CO", "PE", "ES"]), {}),
+                                     ("in_", ("region", ["US", "MX", "BR", "AR", "CL", "CO", "PE", "ES", "GB", "IE", "FR",
+                                                        "DE", "IT", "PT", "NL", "CA", "AU"]), {}),
                                      ("limit", (1,), {})])
 
     def test_the_streamable_rule_is_unchanged(self):

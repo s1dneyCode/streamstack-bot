@@ -3,8 +3,8 @@ Backfill: recompute is_streamable_now for every title, one update for each
 row whose flags differ. A title is streamable when it has ANY
 streaming_availability row, rent and buy included, in one of
 filters.DOOR_REGIONS, the countries the app shows (B5.24; any country until
-then: since B5.22 the writers keep eighteen, and a row in a country the app
-does not show yet must not make a title streamable).
+then: the writers keep more, tmdb.CURATED_REGIONS, and a row in a country the
+app does not show must not make a title streamable).
 
 What each mode writes today:
   --skip-theatres   is_streamable_now only; is_in_theatres is left as it is.

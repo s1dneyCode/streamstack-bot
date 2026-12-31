@@ -1,5 +1,5 @@
 {
- "about": "The catalogue's door, one row per case. Claude, 15/12/2026; it replaces catalogue_door_cases_20261214.json (34 rows): rows K4, K5 and A5 name a store the app carries, and rows P1 to P5 are new. `release_in_days` is the release date counted in days from the test's own `today` (negative = past, 0 = today, null = no date): a movie's date goes under `release_date`, a show's under `first_air_date`. `providers` is sparse and in the shape `TmdbClient.get_watch_providers` returns: a region or a kind that is not written is an empty list. A PROVIDER COUNTS ONLY WHEN THE APP CARRIES IT: its name, whole, is one of the bot's ALLOWED_PROVIDERS, the names its writers keep. `from_the_item_alone` is the verdict before any provider is read (reject, admit, ask); `expect` is the door's answer with the providers in hand.",
+ "about": "The catalogue's door, one row per case. Claude, 15/12/2026; it replaces catalogue_door_cases_20261214.json (34 rows): rows K4, K5 and A5 name a store the app carries, and rows P1 to P5 are new. On 30/12/2026 (B5.26) its regions became the seventeen countries the app shows since version 68, and P5's country Saudi Arabia, which it does not show. `release_in_days` is the release date counted in days from the test's own `today` (negative = past, 0 = today, null = no date): a movie's date goes under `release_date`, a show's under `first_air_date`. `providers` is sparse and in the shape `TmdbClient.get_watch_providers` returns: a region or a kind that is not written is an empty list. A PROVIDER COUNTS ONLY WHEN THE APP CARRIES IT: its name, whole, is one of the bot's ALLOWED_PROVIDERS, the names its writers keep. `from_the_item_alone` is the verdict before any provider is read (reject, admit, ask); `expect` is the door's answer with the providers in hand.",
  "rule": {
   "known_votes": 50,
   "awaited_popularity": 2.0,
@@ -13,7 +13,16 @@
    "CL",
    "CO",
    "PE",
-   "ES"
+   "ES",
+   "GB",
+   "IE",
+   "FR",
+   "DE",
+   "IT",
+   "PT",
+   "NL",
+   "CA",
+   "AU"
   ],
   "kinds": [
    "flatrate",
@@ -788,7 +797,7 @@
   },
   {
    "id": "P5",
-   "why": "a name the app carries, in a country outside the eight",
+   "why": "a name the app carries, in a country the app does not show",
    "item": {
     "media_type": "movie",
     "title": "Carried Abroad",
@@ -800,7 +809,7 @@
     "adult": false
    },
    "providers": {
-    "GB": {
+    "SA": {
      "flatrate": [
       "Netflix"
      ]

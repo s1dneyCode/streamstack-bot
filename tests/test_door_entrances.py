@@ -77,7 +77,7 @@ QUIET_SHOW = {"name": "Quiet Show", "overview": "Quiet.", "poster_path": "/qs.jp
               "vote_count": 10, "vote_average": 6.0, "popularity": 1.0, "first_air_date": "2010-05-01",
               "status": "Returning Series", "genres": []}
 IN_CHILE = _providers(CL=[("flatrate", "Netflix")])
-IN_FRANCE = _providers(FR=[("flatrate", "Netflix")])
+IN_SAUDI_ARABIA = _providers(SA=[("flatrate", "Netflix")])
 # B5.13.1: a name counts only when the app carries it (supabase_client.ALLOWED_PROVIDERS). A store in
 # Chile the app does not carry, and nothing else anywhere.
 NOT_CARRIED = "Claro video"
@@ -147,13 +147,13 @@ class SyncChangesDoorTest(unittest.TestCase):
         self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("0", "1", "0"))
         self.assertEqual(tmdb.gets, [("/movie/900", "watch/providers")])
 
-    def test_e2_a_title_that_must_ask_is_admitted_on_a_provider_in_the_eight_only(self):
+    def test_e2_a_title_that_must_ask_is_admitted_on_a_provider_in_the_doors_countries_only(self):
         # Inserted: a subscription in Chile.
         db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": IN_CHILE})}, movies=[900])
         self.assertEqual([r["tmdb_id"] for r in db.media], [900])
         self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("1", "0", "0"))
-        # Not inserted: the same title, its only provider in a country outside the eight.
-        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": IN_FRANCE})}, movies=[900])
+        # Not inserted: the same title, its only provider in a country the app does not show.
+        db, tmdb, out = _sync({"/movie/900": dict(QUIET, **{"watch/providers": IN_SAUDI_ARABIA})}, movies=[900])
         self.assertEqual(db.media, [])
         self.assertEqual(_counts(out, "CHANGES", "new_inserted", "door_rejected", "errors"), ("0", "1", "0"))
         # A detail without the appended key, for that title: an error, not a rejection, and no second fetch.
@@ -454,7 +454,7 @@ class SweepCrossingTest(unittest.TestCase):
 class SummaryTest(unittest.TestCase):
 
     def test_e8_sync_changes_summary_carries_door_rejected_right_after_new_inserted(self):
-        payloads = {"/movie/900": KNOWN, "/movie/902": dict(QUIET, **{"watch/providers": IN_FRANCE}),
+        payloads = {"/movie/900": KNOWN, "/movie/902": dict(QUIET, **{"watch/providers": IN_SAUDI_ARABIA}),
                     "/movie/550": OLD_MOVIE}
         db, tmdb, out = _sync(payloads, movies=[900, 902, 550], catalog=CATALOG)
         pairs = _summary(out, "CHANGES")

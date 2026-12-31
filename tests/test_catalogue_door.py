@@ -24,7 +24,7 @@ How a row is read (the table's own header): `release_in_days` counts from the
 test's own `today` (a movie's date under `release_date`, a show's under
 `first_air_date`); `providers` is sparse, in the shape
 TmdbClient.get_watch_providers returns, and reaches the door as the row writes
-it, completed with the eight countries (row P5 writes one outside them);
+it, completed with the door's countries (row P5 writes one outside them);
 `from_the_item_alone` is the first step's answer and `expect` the door's. A
 show's title goes under `name`, as TMDb sends it.
 
@@ -49,7 +49,7 @@ from bot.filters import (DOOR_ADMIT, DOOR_ASK, DOOR_REGIONS, DOOR_REJECT, door_a
                          passes_catalogue_door, passes_sync_quality_filter)
 
 TABLE = pathlib.Path(__file__).resolve().parent / "catalogue_door_cases_20261215.json"
-TABLE_SHA256 = "53116f63b37c60ff51807bc26decd9f9d9a498fd2f8c550fb60547c997a2fbf4"
+TABLE_SHA256 = "438790ef6c7693ff6e0d0b11593b7e8ac5748fc05dc742d63e947c5198957d83"
 TODAY = date(2026, 12, 14)
 
 DOC = json.loads(TABLE.read_text(encoding="utf-8"))
@@ -71,8 +71,8 @@ def _item(case: dict, today: date = TODAY) -> dict:
 
 def _providers(case: dict) -> dict:
     """The row's providers as the row writes them, completed to the FULL shape get_watch_providers
-    returns: every kind of every one of the eight countries, and a country the row writes outside the
-    eight (P5) kept with what the row puts under it."""
+    returns: every kind of every one of the door's countries, and a country the row writes outside
+    them (P5) kept with what the row puts under it."""
     sparse = case["providers"]
     regions = list(RULE["regions"]) + [region for region in sparse if region not in RULE["regions"]]
     full = {}
@@ -212,12 +212,12 @@ class DoorTest(_DoorTestCase):
     def test_d1_p5_reaches_the_door_with_its_own_country(self):
         p5 = BY_ID["P5"]
         providers = _providers(p5)
-        # The row's country outside the eight reaches the door as the row writes it...
-        self.assertEqual(providers["GB"]["flatrate"], ["Netflix"])
-        self.assertNotIn("GB", DOOR_REGIONS)
+        # The row's country, which the app does not show, reaches the door as the row writes it...
+        self.assertEqual(providers["SA"]["flatrate"], ["Netflix"])
+        self.assertNotIn("SA", DOOR_REGIONS)
         self.assertFalse(passes_catalogue_door(_item(p5), providers, today=TODAY))
-        # ...and the country is what refuses it: the same providers under one of the eight admit it.
-        self.assertTrue(passes_catalogue_door(_item(p5), {"CL": providers["GB"]}, today=TODAY))
+        # ...and the country is what refuses it: the same providers under one of the door's admit it.
+        self.assertTrue(passes_catalogue_door(_item(p5), {"CL": providers["SA"]}, today=TODAY))
 
     def test_d2_every_row_gives_its_first_step_answer_from_the_item_alone(self):
         for case in CASES:
@@ -245,7 +245,7 @@ class DoorTest(_DoorTestCase):
                     asked += 1
         self.assertEqual((asked, untouched), (25, 14))
 
-    def test_d3_the_second_step_reads_the_eight_countries_and_the_three_kinds_only(self):
+    def test_d3_the_second_step_reads_its_countries_and_the_three_kinds_only(self):
         one = {"flatrate": ["Netflix"], "rent": [], "buy": []}
         for region in DOOR_REGIONS:
             with self.subTest(region=region):
@@ -254,7 +254,7 @@ class DoorTest(_DoorTestCase):
             with self.subTest(kind=kind):
                 self.assertTrue(door_admits_on_providers({"MX": {kind: ["Amazon Video"]}}))
         # Negatives, each beside the positives above: another country, another kind, nothing.
-        self.assertFalse(door_admits_on_providers({"FR": one, "DE": one}))
+        self.assertFalse(door_admits_on_providers({"SA": one, "JP": one}))
         self.assertFalse(door_admits_on_providers({"CL": {"ads": ["Netflix"], "free": ["Amazon Video"]}}))
         self.assertFalse(door_admits_on_providers({}))
         self.assertFalse(door_admits_on_providers({region: {"flatrate": [], "rent": [], "buy": []}
@@ -284,7 +284,7 @@ class DoorTest(_DoorTestCase):
     def test_d9_a_name_counts_whole_and_exact_in_every_country_and_kind(self):
         # B5.13.1 - 0a.1, from the read-only review: names the app does not carry, of four shapes (0a.2,
         # from the second review: a carried name with white space around it), each alone in every list of every
-        # one of the eight countries. A name counts as the writers compare it (`p in ALLOWED_PROVIDERS`):
+        # one of the door's countries. A name counts as the writers compare it (`p in ALLOWED_PROVIDERS`):
         # whole, letter case and white space included.
         asking = _item(BY_ID["K2"])
         carried = supabase_client.ALLOWED_PROVIDERS
@@ -316,7 +316,7 @@ class DoorTest(_DoorTestCase):
 
     def test_d9_a_carried_name_admits_wherever_it_sits_beside_names_that_are_not(self):
         # B5.13.1 - 0a.1: the carried name in another kind, or another country, than the names the app does
-        # not carry. The door reads every list of every one of the eight, not the first one that has names.
+        # not carry. The door reads every list of every one of its countries, not the first one that has names.
         asking = _item(BY_ID["K2"])
         last = DOOR_REGIONS[-1]
         cases = {
